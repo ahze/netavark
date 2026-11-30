@@ -85,9 +85,22 @@ If the `netavark/*` sub-anchors themselves are flushed directly, restore the rul
 # netavark firewall-reload
 ```
 
+### Unmanaged Bridges
+
+A bridge network created with `-o mode=unmanaged --interface-name <host_bridge>` attaches containers directly to an existing host bridge (FreeBSD's counterpart to Linux `macvlan`).
+Netavark adds each container's `epair` interface to that bridge without creating the bridge, assigning a gateway, adding outbound NAT, or adding the subnet to `<isolated>` tables.
+Default `host-local` IPAM (`--subnet`, `--ip`, `--ip-range`, `--mac-address`) gives containers routable LAN addresses on that bridge; with `--ipam-driver none`, address assignment is left to inside the container.
+If the host bridge has no IP address of its own, pass `--disable-dns` when creating the network (otherwise `aardvark-dns` has no address on the bridge to bind to).
+
+### Plugin Drivers
+
+Third-party Netavark plugin drivers work on FreeBSD.
+The `<netns>` argument passed to `setup` and `teardown` is the container's VNET jail name (its container ID) rather than a Linux `/run/netns` path, and the status block returned by the plugin is reported by `podman inspect`.
+
 ### Limitations
 
 Port forwarding via the IPv6 localhost address (`::1`) is not supported, as on Linux.
+The `dhcp` IPAM driver (`netavark-dhcp-proxy`) is not supported on FreeBSD; use `host-local` IPAM, a plugin driver, or `--ipam-driver none`.
 
 ## SEE ALSO
 

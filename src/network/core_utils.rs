@@ -204,6 +204,13 @@ pub fn get_ipam_addresses<'a>(
                 ipv6_enabled: false,
             }
         }
+        #[cfg(target_os = "freebsd")]
+        Some(constants::IPAM_DHCP) => {
+            return Err(NetavarkError::msg(
+                "dhcp ipam driver is unsupported on FreeBSD",
+            ));
+        }
+        #[cfg(not(target_os = "freebsd"))]
         Some(constants::IPAM_DHCP) => internal_types::IPAMAddresses {
             container_addresses: vec![],
             dhcp_enabled: true,
@@ -745,5 +752,49 @@ mod tests {
         assert_eq!(hex, "C5964C6794A11");
         let hex = CoreUtils::create_network_hash("net1", 20);
         assert_eq!(hex, "8E48F37D5DE60467E164");
+    }
+
+    #[test]
+    fn test_get_ipam_addresses_dhcp() {
+        let mut ipam_options = HashMap::new();
+        ipam_options.insert("driver".to_string(), constants::IPAM_DHCP.to_string());
+        let network = types::Network {
+            created: None,
+            dns_enabled: false,
+            driver: constants::DRIVER_BRIDGE.to_string(),
+            id: "test".to_string(),
+            internal: false,
+            ipv6_enabled: false,
+            name: "test".to_string(),
+            network_interface: None,
+            options: None,
+            ipam_options: Some(ipam_options),
+            subnets: None,
+            routes: None,
+            network_dns_servers: None,
+            labels: None,
+        };
+        let opts = types::PerNetworkOptions {
+            aliases: None,
+            interface_name: "eth0".to_string(),
+            static_ips: None,
+            static_mac: None,
+            options: None,
+        };
+        let res = get_ipam_addresses(&opts, &network);
+
+        #[cfg(target_os = "freebsd")]
+        match res {
+            Err(err) => assert_eq!(
+                err.to_string(),
+                "dhcp ipam driver is unsupported on FreeBSD"
+            ),
+            Ok(_) => panic!("expected dhcp ipam to be rejected on FreeBSD"),
+        }
+        #[cfg(not(target_os = "freebsd"))]
+        match res {
+            Ok(ipam) => assert!(ipam.dhcp_enabled),
+            Err(err) => panic!("unexpected error on non-FreeBSD: {err}"),
+        }
     }
 }
