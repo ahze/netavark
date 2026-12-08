@@ -67,11 +67,7 @@ impl firewall::FirewallDriver for Pf {
         firewall::PF
     }
 
-    fn setup_network(
-        &self,
-        network_setup: SetupNetwork,
-        _dbus_conn: &Option<zbus::blocking::Connection>,
-    ) -> NetavarkResult<()> {
+    fn setup_network(&self, network_setup: SetupNetwork) -> NetavarkResult<()> {
         let _lock = firewall::state::lock_pf(&self.config_dir)?;
         let mut all_networks = firewall::state::read_network_configs(&self.config_dir)?;
         all_networks.retain(|n| n.network_hash_name != network_setup.network_hash_name);
@@ -135,11 +131,7 @@ impl firewall::FirewallDriver for Pf {
         Ok(())
     }
 
-    fn setup_port_forward(
-        &self,
-        setup_portfw: PortForwardConfig,
-        _dbus_conn: &Option<zbus::blocking::Connection>,
-    ) -> NetavarkResult<()> {
+    fn setup_port_forward(&self, setup_portfw: PortForwardConfig) -> NetavarkResult<()> {
         let _lock = firewall::state::lock_pf(&self.config_dir)?;
         let spec = container_spec(&setup_portfw, &interface_for_subnet)?;
         let pf = open_pf()?;

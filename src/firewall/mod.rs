@@ -6,7 +6,7 @@ use crate::network::internal_types::{
 };
 use log::{debug, info};
 #[cfg(target_os = "linux")]
-use zbus::blocking::Connection;
+use zbus::Connection;
 
 #[cfg(target_os = "linux")]
 pub mod firewalld;
@@ -29,20 +29,12 @@ pub(crate) const PF: &str = "pf";
 /// and port mappings.
 pub trait FirewallDriver {
     /// Set up firewall rules for the given network,
-    fn setup_network(
-        &self,
-        network_setup: SetupNetwork,
-        dbus_con: &Option<zbus::blocking::Connection>,
-    ) -> NetavarkResult<()>;
+    fn setup_network(&self, network_setup: SetupNetwork) -> NetavarkResult<()>;
     /// Tear down firewall rules for the given network.
     fn teardown_network(&self, tear: TearDownNetwork) -> NetavarkResult<()>;
 
     /// Set up port-forwarding firewall rules for a given container.
-    fn setup_port_forward(
-        &self,
-        setup_pw: PortForwardConfig,
-        dbus_con: &Option<zbus::blocking::Connection>,
-    ) -> NetavarkResult<()>;
+    fn setup_port_forward(&self, setup_pw: PortForwardConfig) -> NetavarkResult<()>;
     /// Tear down port-forwarding firewall rules for a single container.
     fn teardown_port_forward(&self, teardown_pf: TeardownPortForward) -> NetavarkResult<()>;
 
@@ -50,10 +42,60 @@ pub trait FirewallDriver {
     fn driver_name(&self) -> &str;
 }
 
+/// Same as FirewallDriver, just with async setup and teardown methods.
+#[cfg(target_os = "linux")]
+trait AsyncFirewallDriver {
+    /// Set up firewall rules for the given network,
+    async fn setup_network(&self, network_setup: SetupNetwork) -> NetavarkResult<()>;
+    /// Tear down firewall rules for the given network.
+    async fn teardown_network(&self, tear: TearDownNetwork) -> NetavarkResult<()>;
+
+    /// Set up port-forwarding firewall rules for a given container.
+    async fn setup_port_forward(&self, setup_pw: PortForwardConfig) -> NetavarkResult<()>;
+    /// Tear down port-forwarding firewall rules for a single container.
+    async fn teardown_port_forward(&self, teardown_pf: TeardownPortForward) -> NetavarkResult<()>;
+
+    /// Return the name of the driver.
+    fn driver_name(&self) -> &str;
+
+    fn runtime(&self) -> &tokio::runtime::Runtime;
+}
+
+/// Provides sync wrapper for async firewall driver.
+#[cfg(target_os = "linux")]
+impl<T: AsyncFirewallDriver> FirewallDriver for T {
+    fn setup_network(&self, network_setup: SetupNetwork) -> NetavarkResult<()> {
+        self.runtime()
+            .block_on(AsyncFirewallDriver::setup_network(self, network_setup))
+    }
+
+    fn teardown_network(&self, tear: TearDownNetwork) -> NetavarkResult<()> {
+        self.runtime()
+            .block_on(AsyncFirewallDriver::teardown_network(self, tear))
+    }
+
+    fn setup_port_forward(&self, setup_pw: PortForwardConfig) -> NetavarkResult<()> {
+        self.runtime()
+            .block_on(AsyncFirewallDriver::setup_port_forward(self, setup_pw))
+    }
+
+    fn teardown_port_forward(&self, teardown_pf: TeardownPortForward) -> NetavarkResult<()> {
+        self.runtime()
+            .block_on(AsyncFirewallDriver::teardown_port_forward(
+                self,
+                teardown_pf,
+            ))
+    }
+
+    fn driver_name(&self) -> &str {
+        AsyncFirewallDriver::driver_name(self)
+    }
+}
+
 /// Types of firewall backend
 enum FirewallImpl {
     #[cfg(target_os = "linux")]
-    Firewalld(Connection),
+    Firewalld,
     #[cfg(target_os = "linux")]
     Nftables,
     #[cfg(target_os = "freebsd")]
@@ -68,18 +110,7 @@ fn get_firewall_impl(driver_name: Option<String>) -> NetavarkResult<FirewallImpl
         debug!("Forcibly using firewall driver {driver}");
         match driver.to_lowercase().as_str() {
             #[cfg(target_os = "linux")]
-            FIREWALLD => {
-                let conn = match Connection::system() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        return Err(NetavarkError::wrap(
-                            "Error retrieving dbus connection for requested firewall backend",
-                            e.into(),
-                        ))
-                    }
-                };
-                return Ok(FirewallImpl::Firewalld(conn));
-            }
+            FIREWALLD => return Ok(FirewallImpl::Firewalld),
             #[cfg(target_os = "linux")]
             NFTABLES => return Ok(FirewallImpl::Nftables),
             #[cfg(not(target_os = "linux"))]
@@ -150,14 +181,14 @@ pub fn get_supported_firewall_driver(
     match get_firewall_impl(driver_name) {
         Ok(fw) => match fw {
             #[cfg(target_os = "linux")]
-            FirewallImpl::Firewalld(conn) => {
+            FirewallImpl::Firewalld => {
                 info!("Using firewalld firewall driver");
-                firewalld::new(conn)
+                firewalld::new(DbusContext::system()?)
             }
             #[cfg(target_os = "linux")]
             FirewallImpl::Nftables => {
                 info!("Using nftables firewall driver");
-                nft::new()
+                nft::new(DbusContext::system().ok())
             }
             #[cfg(target_os = "freebsd")]
             FirewallImpl::Pf => {
@@ -170,5 +201,25 @@ pub fn get_supported_firewall_driver(
             }
         },
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub struct DbusContext {
+    pub runtime: tokio::runtime::Runtime,
+    pub conn: Connection,
+}
+
+#[cfg(target_os = "linux")]
+impl DbusContext {
+    pub fn system() -> NetavarkResult<Self> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| NetavarkError::wrap("failed to build async runtime", e.into()))?;
+        let conn = runtime
+            .block_on(Connection::system())
+            .map_err(|e| NetavarkError::wrap("failed to create DBus connection", e.into()))?;
+        Ok(Self { conn, runtime })
     }
 }

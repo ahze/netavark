@@ -33,16 +33,16 @@ path = "src/test/main.rs"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [dependencies]
 clap = { version = "~4.6.6", features = ["derive", "env"] }
-env_logger = "0.11.11"
-ipnet = { version = "2.12.2", features = ["serde"] }
+env_logger = "0.11.12"
+ipnet = { version = "2.12.3", features = ["serde"] }
 libc = "0.2.157"
 log = "0.4.30"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.146"
-zbus = { version = "5.19.0" }
-nix = { version = "0.31.3", features = ["net", "sched", "signal", "socket", "uio", "user"] }
-rand = "0.10.3"
-sha2 = "0.11.1"
+zbus = { version = "6.0.0" }
+nix = { version = "0.32.0", features = ["net", "sched", "signal", "socket", "uio", "user"] }
+rand = "0.10.4"
+sha2 = "0.11.2"
 base16ct = "1.0.0"
 netlink-packet-route = "0.34.0"
 netlink-packet-core = "0.9.0"
@@ -50,21 +50,22 @@ nftables = "0.6.3"
 fs2 = "0.4.3"
 tokio = { version = "1.54.0", features = ["rt", "rt-multi-thread", "signal", "fs", "time"] }
 tokio-stream = { version = "0.1.19", features = ["net"] }
-tonic = "0.14.8"
-tonic-prost = "0.14.8"
-prost = "0.14.4"
+tonic = "0.14.9"
+tonic-prost = "0.14.9"
+prost = "0.14.6"
 futures-channel = "0.3.34"
 futures-core = "0.3.34"
 futures-util = "0.3.34"
 tower = { version = "0.5.3", features = ["util"] }
 hyper-util = "0.1.21"
-regex = "1.13.1"
-serde_with = "3.21.0"
+regex = "1.13.2"
+serde_with = "3.25.0"
 chrono = { version = "0.4.45", features = ["serde"] }
 
 # The DHCP proxy's client library needs Linux raw packet sockets.
 [target.'cfg(target_os = "linux")'.dependencies]
 mozim = { version = "0.3.4", default-features = false }
+netlink-packet-netfilter = "0.4.0"
 # The libc crate has no FreeBSD netlink definitions; see network/netlink_socket.rs.
 netlink-sys = "0.9.0"
 
@@ -77,5 +78,5 @@ tonic-prost-build = "0.14.9"
 
 [dev-dependencies]
 once_cell = "1.21.4"
-rand = "0.10.3"
+rand = "0.10.4"
 tempfile = "3.27.0"

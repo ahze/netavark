@@ -26,6 +26,7 @@ impl FromStr for NetworkConfig {
             ns_path: "".to_string(),
             container_iface: "".to_string(),
             container_id: "".to_string(),
+            no_default_route: false,
         })
     }
 }
