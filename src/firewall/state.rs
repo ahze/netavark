@@ -336,7 +336,7 @@ pub fn enable_container_port_snat(
         conf.snat_all = true;
         let f = fs_err!(File::create, &path, "update port config")?;
         serde_json::to_writer(f, &conf)?;
-        fw_driver.setup_port_forward((&conf).into(), &None)?;
+        fw_driver.setup_port_forward((&conf).into())?;
     }
     Ok(())
 }

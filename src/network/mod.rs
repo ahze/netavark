@@ -21,6 +21,8 @@ pub mod freebsd;
 pub mod internal_types;
 
 pub mod netlink;
+#[cfg(target_os = "linux")]
+pub mod netlink_netfilter;
 pub mod netlink_route;
 mod netlink_socket;
 pub mod netns;

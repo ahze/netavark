@@ -10,7 +10,7 @@ netavark-pf - description of the interaction of Netavark and pf on FreeBSD
 
 On FreeBSD, Netavark uses the `pf` firewall driver by default.
 It can also be selected by setting `firewall_driver` to `pf` in `containers.conf`, or with the `NETAVARK_FW` environment variable.
-The driver runs `pfctl` and keeps every rule it adds in anchors under `netavark/`.
+The driver talks to `/dev/pf` through `libpfctl` and keeps every rule it adds in anchors under `netavark/`.
 It never edits the host's `pf.conf` or loads the main ruleset.
 
 ### Host Configuration
@@ -24,7 +24,7 @@ anchor "netavark/*"
 ```
 
 `nat-anchor` and `rdr-anchor` go with the translation rules, and `anchor` goes with the filter rules.
-Without these lines `pfctl` still accepts the rules, but pf never evaluates them: containers have no outbound NAT, no isolation, and published ports do not answer.
+Without these lines pf still accepts the anchor rules, but never evaluates them: containers have no outbound NAT, no isolation, and published ports do not answer.
 The older root-ruleset `table <netavark-subnets> persist` and `table <netavark-isolated> persist` declarations are no longer needed; keeping them in an existing `pf.conf` is harmless, though Netavark leaves them empty.
 
 Netavark adds no general `pass` rules for ordinary container traffic.
