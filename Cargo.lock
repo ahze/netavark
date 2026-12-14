@@ -1027,9 +1027,9 @@ dependencies = [
 
 [[package]]
 name = "libpfctl"
-version = "0.1.3"
+version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf386a503ec8ba2cc51d6e55b2a22c82da69107dffce955831e3e99ce4c9d294"
+checksum = "6c5bed0238540b5f587e0912768e06c2e5838f56e51e128bc60686e9a2e618d4"
 dependencies = [
  "libc",
  "libpfctl-sys",

@@ -25,9 +25,8 @@ use std::path::PathBuf;
 
 use ipnet::{IpNet, Ipv6Net};
 use libpfctl::{
-    empty_anchor, new_table, table_address_ipv4_network, table_address_ipv6_network,
-    Direction as PfDirection, Pfctl, PoolType, RuleAction, RuleBuilder, RulesetKind, TableAddress,
-    TableFlags,
+    new_table, table_address_ipv4_network, table_address_ipv6_network, Direction as PfDirection,
+    Pfctl, PoolType, RuleAction, RuleBuilder, RulesetKind, TableAddress, TableFlags, EMPTY_ANCHOR,
 };
 use log::{debug, warn};
 
@@ -806,8 +805,8 @@ fn build_rdr_rule(spec: &RdrRule, anchor: &str) -> NetavarkResult<RuleBuilder> {
         b = b.tag(&c).map_err(|e| pf_err("tag", anchor, e))?;
     }
     b = match spec.target_ip {
-        IpAddr::V4(v4) => b.translation(v4, PoolType::RoundRobin),
-        IpAddr::V6(v6) => b.translation_ipv6(v6, PoolType::RoundRobin),
+        IpAddr::V4(v4) => b.translation(v4, PoolType::None),
+        IpAddr::V6(v6) => b.translation_ipv6(v6, PoolType::None),
     };
     let (start, end) = match spec.target_port {
         PortSpec::Single(p) => (p, p),
@@ -863,8 +862,6 @@ fn replace_isolated_table(
         .map_err(|e| pf_err("new_table", anchor, e))?;
     pf.add_table(&mut table, 0)
         .map_err(|e| pf_err("add_table", anchor, e))?;
-    // DIOCRSETADDRS rejects non-zero pfrt_flags with EINVAL.
-    table.pfrt_flags = 0;
     let mut pfr_addrs: Vec<TableAddress> = addrs
         .iter()
         .copied()
@@ -905,17 +902,17 @@ fn replace_anchor(pf: &Pfctl, anchor: &str, spec: &AnchorSpec) -> NetavarkResult
         .map_err(|e| pf_err("begin_many_on", anchor, e))?;
     for nat in &spec.nat_rules {
         let rule = build_nat_rule(nat, anchor)?;
-        tx.add_built_rule(RulesetKind::Nat, rule, empty_anchor())
+        tx.add_built_rule(RulesetKind::Nat, rule, EMPTY_ANCHOR)
             .map_err(|e| pf_err("add_built_rule(NAT)", anchor, e))?;
     }
     for rdr in &spec.rdr_rules {
         let rule = build_rdr_rule(rdr, anchor)?;
-        tx.add_built_rule(RulesetKind::Rdr, rule, empty_anchor())
+        tx.add_built_rule(RulesetKind::Rdr, rule, EMPTY_ANCHOR)
             .map_err(|e| pf_err("add_built_rule(RDR)", anchor, e))?;
     }
     for filter in &spec.filter_rules {
         let rule = build_filter_rule(filter, anchor)?;
-        tx.add_built_rule(RulesetKind::Filter, rule, empty_anchor())
+        tx.add_built_rule(RulesetKind::Filter, rule, EMPTY_ANCHOR)
             .map_err(|e| pf_err("add_built_rule(FILTER)", anchor, e))?;
     }
     tx.commit().map_err(|e| pf_err("commit", anchor, e))?;
@@ -967,7 +964,7 @@ fn flush_anchor(pf: &Pfctl, anchor: &str) -> NetavarkResult<()> {
         }
     }
     let mut table_filter =
-        new_table(empty_anchor(), &anchor_c, 0).map_err(|e| pf_err("new_table", anchor, e))?;
+        new_table(EMPTY_ANCHOR, &anchor_c, 0).map_err(|e| pf_err("new_table", anchor, e))?;
     if let Err(e) = pf.clear_tables(&mut table_filter, 0) {
         // Anchors without tables (such as container anchors) return ENODEV/ENOENT.
         if !is_missing_table_err(&e) {
