@@ -36,15 +36,32 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7
-    - name: Clippy and unit tests in a FreeBSD VM
-      uses: vmactions/freebsd-vm@v1
+    - name: Set up Lima
+      uses: lima-vm/lima-actions/setup@v1
+      id: lima
+    - name: Cache Lima VM images
+      uses: actions/cache@v4
       with:
-        release: "15.1"
-        prepare: |
-          pkg install -y rust protobuf libpfctl llvm
-        run: |
-          export LIBCLANG_PATH="$(llvm-config --libdir)"
-          rustc --version
-          cargo clippy -p netavark -- -D warnings
-          cargo check --all-targets
-          cargo test
+        path: ~/.cache/lima
+        key: lima-freebsd-15-${{ steps.lima.outputs.version }}
+    - name: Start FreeBSD VM
+      run: |
+        sudo apt-get install -qqy --no-install-recommends xorriso
+        limactl start --plain --yes --name=freebsd --cpus=4 --memory=8 --disk=20 template:freebsd-15
+    - name: Copy repository into VM
+      run: |
+        tar czf - --exclude=.git . | ssh lima-freebsd 'mkdir -p /tmp/netavark && tar xzf - -C /tmp/netavark'
+    - name: Install dependencies
+      run: |
+        ssh lima-freebsd 'sudo env ASSUME_ALWAYS_YES=yes pkg install -y rust protobuf libpfctl llvm'
+    - name: Clippy and unit tests
+      run: |
+        ssh lima-freebsd 'sh -eux' <<'EOF'
+        cd /tmp/netavark
+        export CARGO_TERM_COLOR=always
+        export LIBCLANG_PATH="$(llvm-config --libdir)"
+        rustc --version
+        cargo clippy -p netavark -- -D warnings
+        cargo check --all-targets
+        cargo test
+        EOF
