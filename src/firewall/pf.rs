@@ -804,9 +804,11 @@ fn build_rdr_rule(spec: &RdrRule, anchor: &str) -> NetavarkResult<RuleBuilder> {
         let c = cstr(tag, "tag")?;
         b = b.tag(&c).map_err(|e| pf_err("tag", anchor, e))?;
     }
+    // libpfctl 0.1.6's RuleBuilder::build() checks `nat.opts == 0` on Rdr
+    // rules, so PoolType::None (PF_POOL_NONE = 0) is rejected as missing a pool.
     b = match spec.target_ip {
-        IpAddr::V4(v4) => b.translation(v4, PoolType::None),
-        IpAddr::V6(v6) => b.translation_ipv6(v6, PoolType::None),
+        IpAddr::V4(v4) => b.translation(v4, PoolType::RoundRobin),
+        IpAddr::V6(v6) => b.translation_ipv6(v6, PoolType::RoundRobin),
     };
     let (start, end) = match spec.target_port {
         PortSpec::Single(p) => (p, p),
@@ -1367,11 +1369,174 @@ mod tests {
         assert_eq!(spec.filter_rules[0].family, Family::Inet);
     }
 
+    fn assert_spec_builds(spec: &AnchorSpec) {
+        let anchor = "netavark/test";
+        for nat in &spec.nat_rules {
+            build_nat_rule(nat, anchor)
+                .expect("build_nat_rule")
+                .build()
+                .expect("nat RuleBuilder::build");
+        }
+        for rdr in &spec.rdr_rules {
+            build_rdr_rule(rdr, anchor)
+                .expect("build_rdr_rule")
+                .build()
+                .expect("rdr RuleBuilder::build");
+        }
+        for filter in &spec.filter_rules {
+            build_filter_rule(filter, anchor)
+                .expect("build_filter_rule")
+                .build()
+                .expect("filter RuleBuilder::build");
+        }
+    }
+
     #[test]
     fn port_spec_overflow_rejected() {
         assert_eq!(port_spec(65535, 1).unwrap(), PortSpec::Single(65535));
         assert_eq!(port_spec(65534, 2).unwrap(), PortSpec::Range(65534, 65535));
         assert!(port_spec(65535, 2).is_err());
         assert!(port_spec(65530, 10).is_err());
+    }
+
+    #[test]
+    fn built_rules_validate_in_libpfctl() {
+        let net_a = SetupNetwork {
+            outbound_addr6: Some("2001:db8::5".parse().unwrap()),
+            ..net(
+                "strict_a",
+                vec!["10.89.1.0/24", "fd00:1::/64"],
+                IsolateOption::Strict,
+                false,
+            )
+        };
+        let net_b = SetupNetwork {
+            outbound_addr4: Some(Ipv4Addr::new(192, 168, 86, 5)),
+            ..net("open", vec!["10.89.2.0/24"], IsolateOption::Never, false)
+        };
+        let net_int = net("int", vec!["10.89.3.0/24"], IsolateOption::Strict, true);
+        let all = vec![net_a, net_b, net_int];
+        for s in &all {
+            assert_spec_builds(&network_spec(s, &all, "re0"));
+        }
+
+        let mappings = Some(vec![
+            mapping("", 18080, 8000, "tcp", 1),
+            mapping("192.168.86.5", 2000, 3000, "udp,tcp", 11),
+            mapping("::1", 8443, 443, "tcp", 1),
+        ]);
+        let dns = vec!["10.89.1.1".parse().unwrap(), "fd00:1::1".parse().unwrap()];
+        for snat_all in [false, true] {
+            let setup = PortForwardConfig {
+                container_id: "0123456789abcdef".into(),
+                network_id: "id".into(),
+                port_mappings: &mappings,
+                network_name: "strict_a".into(),
+                network_hash_name: "hash".into(),
+                container_ip_v4: Some("10.89.1.2".parse().unwrap()),
+                subnet_v4: Some("10.89.1.0/24".parse().unwrap()),
+                container_ip_v6: Some("fd00:1::2".parse().unwrap()),
+                subnet_v6: Some("fd00:1::/64".parse().unwrap()),
+                dns_port: 5353,
+                dns_server_ips: &dns,
+                internal: false,
+                snat_all,
+            };
+            let bridge = |_: &IpNet| Some("nvtest0".to_string());
+            let spec = container_spec(&setup, &bridge).unwrap();
+            assert_spec_builds(&spec);
+        }
+    }
+
+    /// Privileged kernel test: commits real NAT, RDR, filter, and `<isolated>`
+    /// table transactions into `/dev/pf` on `lo0` and flushes them cleanly.
+    #[test]
+    #[ignore = "requires root and an active /dev/pf device"]
+    fn kernel_pf_anchor_roundtrip() {
+        struct AnchorCleanup<'a> {
+            pf: &'a Pfctl,
+            anchors: Vec<String>,
+        }
+        impl Drop for AnchorCleanup<'_> {
+            fn drop(&mut self) {
+                for a in &self.anchors {
+                    let _ = flush_anchor(self.pf, a);
+                }
+            }
+        }
+
+        let pf = Pfctl::open().expect("open /dev/pf");
+        let pid = std::process::id();
+        let net_anchor = format!("netavark/citest-net-{pid}");
+        let ctr_anchor = format!("netavark/citest-ctr-{pid}");
+        let _guard = AnchorCleanup {
+            pf: &pf,
+            anchors: vec![net_anchor.clone(), ctr_anchor.clone()],
+        };
+
+        let mut net_a = net(
+            "citest_a",
+            vec!["10.254.1.0/24", "fd00:254:1::/64"],
+            IsolateOption::Strict,
+            false,
+        );
+        net_a.bridge_name = "lo0".into();
+        let mut net_b = net(
+            "citest_b",
+            vec!["10.254.2.0/24", "fd00:254:2::/64"],
+            IsolateOption::Strict,
+            false,
+        );
+        net_b.bridge_name = "lo0".into();
+        let all = vec![net_a, net_b];
+
+        let isolated_spec = network_spec(&all[0], &all, "lo0");
+        replace_anchor(&pf, &net_anchor, &isolated_spec).expect("commit isolated network anchor");
+        assert!(anchor_exists(&pf, &net_anchor));
+
+        // Transition isolated -> open to exercise delete_isolated_table in kernel.
+        let mut open_net = net(
+            "citest_a",
+            vec!["10.254.1.0/24", "fd00:254:1::/64"],
+            IsolateOption::Never,
+            false,
+        );
+        open_net.bridge_name = "lo0".into();
+        let open_spec = network_spec(&open_net, std::slice::from_ref(&open_net), "lo0");
+        replace_anchor(&pf, &net_anchor, &open_spec).expect("commit open network anchor");
+
+        let mappings = Some(vec![
+            mapping("", 28080, 8080, "tcp", 1),
+            mapping("127.0.0.1", 29000, 9000, "udp,tcp", 3),
+            mapping("::1", 28443, 8443, "tcp", 1),
+        ]);
+        let dns = vec![
+            "10.254.1.1".parse().unwrap(),
+            "fd00:254:1::1".parse().unwrap(),
+        ];
+        for snat_all in [false, true] {
+            let setup = PortForwardConfig {
+                container_id: "0123456789abcdef".into(),
+                network_id: "id".into(),
+                port_mappings: &mappings,
+                network_name: "citest_a".into(),
+                network_hash_name: "citest".into(),
+                container_ip_v4: Some("10.254.1.2".parse().unwrap()),
+                subnet_v4: Some("10.254.1.0/24".parse().unwrap()),
+                container_ip_v6: Some("fd00:254:1::2".parse().unwrap()),
+                subnet_v6: Some("fd00:254:1::/64".parse().unwrap()),
+                dns_port: 5353,
+                dns_server_ips: &dns,
+                internal: false,
+                snat_all,
+            };
+            let bridge = |_: &IpNet| Some("lo0".to_string());
+            let ctr_spec = container_spec(&setup, &bridge).unwrap();
+            replace_anchor(&pf, &ctr_anchor, &ctr_spec).expect("commit container anchor");
+            assert!(anchor_exists(&pf, &ctr_anchor));
+        }
+
+        flush_anchor(&pf, &ctr_anchor).expect("flush container anchor");
+        flush_anchor(&pf, &net_anchor).expect("flush network anchor");
     }
 }

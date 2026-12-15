@@ -47,7 +47,20 @@ jobs:
     - name: Start FreeBSD VM
       run: |
         sudo apt-get install -qqy --no-install-recommends xorriso
-        limactl start --plain --yes --name=freebsd --cpus=4 --memory=8 --disk=20 template:freebsd-15
+        start_vm() {
+          limactl start --plain --yes --timeout=3m --name=freebsd --cpus=4 --memory=8 --disk=20 template:freebsd-15
+        }
+        if ! start_vm; then
+          echo "::warning::First FreeBSD Lima boot timed out; dumping serial log and retrying once"
+          tail -n 100 ~/.lima/freebsd/serial*.log ~/.lima/freebsd/ha.stderr.log || true
+          limactl delete -f freebsd || true
+          start_vm
+        fi
+    - name: Dump Lima logs on failure
+      if: failure()
+      run: |
+        tail -n 200 ~/.lima/freebsd/serial*.log ~/.lima/freebsd/ha.stderr.log || true
+        sudo dmesg | tail -n 50 || true
     - name: Copy repository into VM
       run: |
         tar czf - --exclude=.git . | ssh lima-freebsd 'mkdir -p /tmp/netavark && tar xzf - -C /tmp/netavark'
@@ -64,4 +77,8 @@ jobs:
         cargo clippy -p netavark -- -D warnings
         cargo check --all-targets
         cargo test
+        sudo kldload pf || true
+        sudo pfctl -e || true
+        sudo env PATH="$PATH" HOME="$HOME" CARGO_TERM_COLOR=always LIBCLANG_PATH="$LIBCLANG_PATH" \
+          cargo test --lib firewall::pf::tests::kernel_pf_anchor_roundtrip -- --ignored --exact
         EOF
