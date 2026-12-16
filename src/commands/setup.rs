@@ -176,6 +176,43 @@ impl Setup {
         }
 
         if !aardvark_entries.is_empty() {
+            #[cfg(target_os = "freebsd")]
+            let mut dhcp_upstream_dns: Option<Vec<std::net::IpAddr>> = None;
+            #[cfg(target_os = "freebsd")]
+            if network_options.dns_servers.is_none()
+                && aardvark_entries.iter().any(|e| !e.is_internal)
+            {
+                // When a container is attached to both a non-internal aardvark-dns
+                // network and a non-DNS network (such as an unmanaged DHCP bridge),
+                // keep only aardvark-dns in StatusBlock.dns_server_ips so Podman
+                // never places a LAN router's resolver ahead of aardvark-dns in
+                // /etc/resolv.conf, and forward any DHCP-provided DNS servers to
+                // aardvark-dns as this container's upstream resolvers.
+                let mut collected = Vec::new();
+                for (net_name, status) in &mut response {
+                    if !aardvark_entries.iter().any(|e| e.network_name == net_name) {
+                        if let Some(ips) = status.dns_server_ips.replace(Vec::new()) {
+                            for ip in ips {
+                                if !collected.contains(&ip) {
+                                    collected.push(ip);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !collected.is_empty() {
+                    dhcp_upstream_dns = Some(collected);
+                }
+            }
+            #[cfg(target_os = "freebsd")]
+            if dhcp_upstream_dns.is_some() {
+                for entry in &mut aardvark_entries {
+                    if !entry.is_internal && entry.container_dns_servers.is_none() {
+                        entry.container_dns_servers = &dhcp_upstream_dns;
+                    }
+                }
+            }
+
             if Path::new(&aardvark_bin).exists() {
                 let path = Path::new(&config_dir).join("aardvark-dns");
 

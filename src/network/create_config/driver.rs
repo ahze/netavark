@@ -31,6 +31,19 @@ pub fn setup_bridge_options(network: &mut Network) -> NetavarkResult<(bool, bool
     }
 
     let bridge_opts = parse_bridge_opts(&network.options, true)?;
+    #[cfg(target_os = "freebsd")]
+    if let Some(vid) = bridge_opts.vlan {
+        if vid == 0 {
+            return Err(NetavarkError::msg(
+                "vlan must be between 1 and 4094 on FreeBSD",
+            ));
+        }
+        if bridge_opts.mode.as_deref() != Some("unmanaged") {
+            return Err(NetavarkError::msg(
+                "cannot use vlan option without using the option mode=unmanaged on FreeBSD",
+            ));
+        }
+    }
     if bridge_opts.vlan.is_some() {
         return Ok((false, false));
     }

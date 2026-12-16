@@ -144,7 +144,7 @@ impl driver::NetworkDriver for Bridge<'_> {
         let no_default_route: bool = opts.no_default_route.unwrap_or(false);
         let vrf: Option<String> = opts.vrf.clone();
         let vlan: Option<u16> = opts.vlan;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         if vlan.is_some() {
             return Err(NetavarkError::msg(
                 "the vlan option is not supported on this platform",
@@ -163,6 +163,20 @@ impl driver::NetworkDriver for Bridge<'_> {
         };
 
         let mode = get_bridge_mode_from_string(mode.as_deref())?;
+
+        #[cfg(target_os = "freebsd")]
+        if let Some(vid) = vlan {
+            if vid == 0 {
+                return Err(NetavarkError::msg(
+                    "vlan must be between 1 and 4094 on FreeBSD",
+                ));
+            }
+            if let BridgeMode::Managed = mode {
+                return Err(NetavarkError::msg(
+                    "cannot use vlan option without using the option mode=unmanaged on FreeBSD",
+                ));
+            }
+        }
 
         // Cannot chain both conditions with "&&"
         // until https://github.com/rust-lang/rust/issues/53667 is stable
@@ -279,6 +293,11 @@ impl driver::NetworkDriver for Bridge<'_> {
 
         if let Some(netns_sock) = netns_sock {
             self.netns_teardown(netns_sock, &mut error_list);
+        } else {
+            #[cfg(target_os = "freebsd")]
+            if let Err(err) = crate::network::dhcp::dhcp_teardown_without_netns(&self.info) {
+                error_list.push(err);
+            }
         }
         self.host_teardown(host_sock, &mut error_list);
 
@@ -337,10 +356,26 @@ impl<'a> Bridge<'a> {
             mac_address: container_veth_mac,
             subnets: Option::from(subnets),
         };
+        #[cfg(target_os = "freebsd")]
+        let dhcp_container_addrs: Vec<IpNet>;
+        #[cfg(target_os = "freebsd")]
+        let active_container_addrs: &[IpNet] = if data.ipam.dhcp_enabled {
+            dhcp_container_addrs = interface
+                .subnets
+                .as_ref()
+                .map(|s| s.iter().map(|n| n.ipnet).collect())
+                .unwrap_or_default();
+            &dhcp_container_addrs
+        } else {
+            &data.ipam.container_addresses
+        };
+        #[cfg(not(target_os = "freebsd"))]
+        let active_container_addrs: &[IpNet] = &data.ipam.container_addresses;
+
         // Add interface to interfaces (part of StatusBlock)
         interfaces.insert(data.container_interface_name.clone(), interface);
         let _ = response.interfaces.insert(interfaces);
-        let aardvark_entry = if self.info.network.dns_enabled {
+        let aardvark_entry = if core_utils::network_uses_aardvark_dns(self.info.network) {
             let _ = response
                 .dns_server_ips
                 .insert(data.ipam.nameservers.clone());
@@ -352,7 +387,7 @@ impl<'a> Bridge<'a> {
 
             let mut ipv4 = Vec::new();
             let mut ipv6 = Vec::new();
-            for ipnet in &data.ipam.container_addresses {
+            for ipnet in active_container_addrs {
                 match ipnet.addr() {
                     IpAddr::V4(v4) => {
                         ipv4.push(v4);
@@ -453,7 +488,7 @@ impl<'a> Bridge<'a> {
                 if let Some(ref entry) = aardvark_entry {
                     if std::path::Path::new("/dev/pf").exists() {
                         self.setup_unmanaged_dns_redirect(
-                            &data.ipam.container_addresses,
+                            active_container_addrs,
                             &entry.network_gateways,
                         )?;
                     } else {
@@ -1516,6 +1551,15 @@ fn create_veth_pair<'fd>(
             freebsd::bridge_add_member(&data.bridge_interface_name, &host_name),
             format!("add {host_name} to bridge {}", data.bridge_interface_name)
         )?;
+        if let Some(vid) = data.vlan {
+            wrap!(
+                freebsd::bridge_set_pvid(&data.bridge_interface_name, &host_name, vid),
+                format!(
+                    "set untagged vlan {vid} on {host_name} in bridge {}",
+                    data.bridge_interface_name
+                )
+            )?;
+        }
 
         let veth = netns
             .get_link(LinkID::Name(data.container_interface_name.to_string()))
@@ -1608,6 +1652,7 @@ fn validate_bridge_link(
         }
         if let LinkAttribute::LinkInfo(info) = nla {
             // when vlan is requested also check the VlanFiltering attribute
+            #[cfg(target_os = "linux")]
             if vlan {
                 for inf in info.iter() {
                     if let LinkInfo::Data(data) = inf {
@@ -1639,6 +1684,8 @@ fn validate_bridge_link(
                     }
                 }
             }
+            #[cfg(not(target_os = "linux"))]
+            let _ = (vlan, &netlink);
 
             for inf in info.iter() {
                 if let LinkInfo::Kind(kind) = inf {
@@ -1656,6 +1703,17 @@ fn validate_bridge_link(
     }
 
     if header_index != 0 {
+        #[cfg(target_os = "freebsd")]
+        if vlan
+            && !wrap!(
+                crate::network::freebsd::bridge_has_vlanfilter(br_name),
+                format!("check vlanfilter on bridge {br_name}")
+            )?
+        {
+            return Err(NetavarkError::msg(format!(
+                "bridge {br_name} does not have vlanfilter enabled (run: ifconfig {br_name} vlanfilter)"
+            )));
+        }
         return Ok((header_index, mtu));
     }
 

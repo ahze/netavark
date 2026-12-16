@@ -24,6 +24,8 @@ impl Clear for Cursor<Vec<u8>> {
 
 impl Clear for File {
     fn clear(&mut self) -> Result<(), ClearError> {
+        #[cfg(target_os = "freebsd")]
+        std::io::Seek::rewind(self).map_err(|e| ClearError { msg: e.to_string() })?;
         match self.set_len(0) {
             Ok(_) => Ok(()),
             Err(e) => Err(ClearError { msg: e.to_string() }),
@@ -449,5 +451,31 @@ mod cache_tests {
 
             assert_eq!(deserialized_updated_lease, &new_lease);
         }
+    }
+
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn file_writer_rewinds_on_update_and_remove() {
+        let path =
+            std::env::temp_dir().join(format!("nv-lease-cache-test-{}.json", std::process::id()));
+        let file = std::fs::File::create(&path).expect("create temp cache file");
+        let mut cache = LeaseCache::new(file).expect("new LeaseCache<File>");
+        let mac = random_macaddr();
+        let mut lease = random_lease(&mac);
+        lease.yiaddr = "10.77.0.100".to_string();
+        cache.add_lease(&mac, &lease).expect("add_lease");
+        lease.yiaddr = "10.77.0.222".to_string();
+        cache
+            .update_lease(&mac, lease.clone())
+            .expect("update_lease");
+        let raw = std::fs::read(&path).expect("read updated cache");
+        assert_eq!(raw.first(), Some(&b'{'));
+        let parsed: HashMap<String, Vec<NetavarkLease>> =
+            serde_json::from_slice(&raw).expect("valid JSON without leading NULs");
+        assert_eq!(parsed[&mac][0].yiaddr, "10.77.0.222");
+        cache.remove_lease(&mac).expect("remove_lease");
+        let empty_raw = std::fs::read_to_string(&path).expect("read empty cache");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(empty_raw, "{}");
     }
 }

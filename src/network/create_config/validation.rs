@@ -93,18 +93,7 @@ pub fn validate_ipam_driver(
     match ipam_driver {
         None => Ok(()),
         Some(driver) if driver == constants::IPAM_HOSTLOCAL => Ok(()),
-        Some(driver) if driver == constants::IPAM_DHCP => {
-            #[cfg(target_os = "freebsd")]
-            {
-                Err(NetavarkError::msg(
-                    "dhcp ipam driver is unsupported on FreeBSD",
-                ))
-            }
-            #[cfg(not(target_os = "freebsd"))]
-            {
-                Ok(())
-            }
-        }
+        Some(driver) if driver == constants::IPAM_DHCP => Ok(()),
         Some(driver) if driver == constants::IPAM_NONE => {
             let subnetlen = subnets.as_ref().map_or(0, |v| v.len());
             if subnetlen > 0 {
@@ -384,13 +373,6 @@ mod tests {
         let mut opts = HashMap::new();
         opts.insert("driver".to_string(), constants::IPAM_DHCP.to_string());
         let res = validate_ipam_driver(&Some(opts), &None);
-
-        #[cfg(target_os = "freebsd")]
-        assert_eq!(
-            res.unwrap_err().to_string(),
-            "dhcp ipam driver is unsupported on FreeBSD"
-        );
-        #[cfg(not(target_os = "freebsd"))]
         assert!(res.is_ok());
     }
 }

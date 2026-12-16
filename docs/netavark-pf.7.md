@@ -86,12 +86,15 @@ If the `netavark/*` sub-anchors themselves are flushed directly, restore the rul
 # netavark firewall-reload
 ```
 
-### Unmanaged Bridges
+### Unmanaged Bridges, DHCP, and VLANs
 
 A bridge network created with `-o mode=unmanaged --interface-name <host_bridge>` attaches containers directly to an existing host bridge (FreeBSD's counterpart to Linux `macvlan`).
 Netavark adds each container's `epair` interface to that bridge without creating the bridge, assigning a gateway, adding outbound NAT, or adding the subnet to `<isolated>` tables.
-Default `host-local` IPAM (`--subnet`, `--ip`, `--ip-range`, `--mac-address`) gives containers routable LAN addresses on that bridge; with `--ipam-driver none`, address assignment is left to inside the container.
-If the host bridge has no IP address of its own, pass `--disable-dns` when creating the network (otherwise `aardvark-dns` has no address on the bridge to bind to).
+Default `host-local` IPAM (`--subnet`, `--ip`, `--ip-range`, `--mac-address`) gives containers static or pooled LAN addresses on that bridge; with `--ipam-driver none`, address assignment is left to inside the container.
+Passing `--ipam-driver dhcp` on an unmanaged bridge acquires and renews an IPv4 lease from the LAN's DHCP server via `netavark dhcp-proxy` over `/dev/bpf` (automatically started on demand at `/var/run/podman/nv-proxy.sock` with logs in `/var/run/podman/nv-proxy.log`, sending a MAC-based Option 61 Client-ID, renewing at T1/T2, releasing on container stop unless the VNET jail was already destroyed, and disabling `aardvark-dns` by default unless network `--dns` is set).
+When a container is attached to both a `--ipam-driver dhcp` bridge and a non-internal `aardvark-dns` network without container `--dns`, `/etc/resolv.conf` points to `aardvark-dns` and forwards external queries to the DHCP lease's DNS servers.
+Passing `-o vlan=<vid>` (`1`–`4094`) on an unmanaged bridge configures the container's bridge member port with untagged PVID `<vid>` (`ifconfig <host_bridge> untagged <epair> <vid>`); the host bridge must already have `vlanfilter` enabled (`ifconfig <host_bridge> vlanfilter`).
+If the host bridge has no IP address of its own and `host-local` IPAM is used, pass `--disable-dns` when creating the network (otherwise `aardvark-dns` has no address on the bridge to bind to).
 When DNS is enabled on an unmanaged bridge and `dns_bind_port` is set to a port other than 53, Netavark installs a `netavark/00-<hash>-<id>` redirect scoped to each container's address so host or LAN resolvers listening on port 53 are unaffected.
 
 ### Plugin Drivers
@@ -103,7 +106,6 @@ The `<netns>` argument passed to `setup` and `teardown` is the container's VNET 
 
 Connecting from the host itself to a published port via the IPv6 loopback address (`[::1]:port`) is dropped by FreeBSD's RFC 4291 loopback scope check on return packets (`ip6s_badscope`); connect via `127.0.0.1`, the bridge gateway IPv6 address, or a non-loopback host IPv6 address instead.
 FreeBSD `pf` does not rewrite SCTP destination ports on `rdr`, so SCTP port mappings require matching host and container port numbers.
-The `dhcp` IPAM driver (`netavark-dhcp-proxy`) is not supported on FreeBSD; use `host-local` IPAM, a plugin driver, or `--ipam-driver none`.
 
 ## SEE ALSO
 
