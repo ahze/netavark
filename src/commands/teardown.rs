@@ -57,7 +57,7 @@ impl Teardown {
 
         let mut aardvark_entries = Vec::new();
         for (key, network) in &network_options.network_info {
-            if network.dns_enabled && network.driver == DRIVER_BRIDGE {
+            if core_utils::network_uses_aardvark_dns(network) && network.driver == DRIVER_BRIDGE {
                 match network_options.container_id.as_str().try_into() {
                     Ok(id) => {
                         aardvark_entries.push(AardvarkEntry {

@@ -47,7 +47,25 @@ use crate::{
     network::core_utils,
 };
 
+#[cfg(not(target_os = "freebsd"))]
+trait ProxyCacheWriter: Write + Clear {}
+#[cfg(not(target_os = "freebsd"))]
+impl<T: Write + Clear> ProxyCacheWriter for T {}
+
+#[cfg(target_os = "freebsd")]
+trait ProxyCacheWriter: Write + Clear + Send + 'static {}
+#[cfg(target_os = "freebsd")]
+impl<T: Write + Clear + Send + 'static> ProxyCacheWriter for T {}
+
+#[cfg(not(target_os = "freebsd"))]
 type TaskData = (Arc<tokio::sync::Mutex<DhcpV4Service>>, AbortHandle);
+#[cfg(target_os = "freebsd")]
+type TaskData = (
+    Arc<tokio::sync::Mutex<DhcpV4Service>>,
+    AbortHandle,
+    String,
+    String,
+);
 
 #[derive(Debug)]
 /// This is the tonic netavark proxy service that is required to impl the
@@ -161,24 +179,48 @@ impl<W: Write + Clear + Send + 'static> NetavarkProxy for NetavarkProxyService<W
         let cache = self.cache.clone();
         let tasks = self.task_map.clone();
 
+        #[cfg(not(target_os = "freebsd"))]
+        let target_mac = nc.container_mac_addr.clone();
+        #[cfg(target_os = "freebsd")]
+        let dead_netns_teardown = nc.container_mac_addr.is_empty();
+        #[cfg(target_os = "freebsd")]
+        let mut target_mac = nc.container_mac_addr.clone();
+
         let maybe_service_arc = {
             // Scope for the std::sync::MutexGuard
             let mut tasks_guard = tasks.lock().expect("lock tasks");
 
-            if let Some((service_arc, handle)) = tasks_guard.remove(&nc.container_mac_addr) {
-                handle.abort();
-                Some(service_arc)
+            #[cfg(target_os = "freebsd")]
+            if target_mac.is_empty() {
+                if let Some(found_mac) = tasks_guard
+                    .iter()
+                    .find(|(_, (_, _, ns, iface))| {
+                        ns == &nc.ns_path && iface == &nc.container_iface
+                    })
+                    .map(|(m, _)| m.clone())
+                {
+                    target_mac = found_mac;
+                }
+            }
+
+            if let Some(entry) = tasks_guard.remove(&target_mac) {
+                entry.1.abort();
+                Some(entry.0)
             } else {
                 None
             }
         };
         if let Some(service_arc) = maybe_service_arc {
-            let mut service = service_arc.lock().await;
-            if let Err(e) = service.release_lease().await {
-                warn!(
-                    "Failed to send DHCPRELEASE for {}: {}",
-                    nc.container_mac_addr, e
-                );
+            #[cfg(target_os = "freebsd")]
+            let should_release = !dead_netns_teardown;
+            #[cfg(not(target_os = "freebsd"))]
+            let should_release = true;
+
+            if should_release {
+                let mut service = service_arc.lock().await;
+                if let Err(e) = service.release_lease().await {
+                    warn!("Failed to send DHCPRELEASE for {}: {}", target_mac, e);
+                }
             }
         }
 
@@ -186,7 +228,7 @@ impl<W: Write + Clear + Send + 'static> NetavarkProxy for NetavarkProxyService<W
         let lease = cache
             .lock()
             .expect("Could not unlock cache. A thread was poisoned")
-            .remove_lease(&nc.container_mac_addr)
+            .remove_lease(&target_mac)
             .map_err(|e| Status::internal(e.to_string()))?;
 
         Ok(Response::new(lease))
@@ -280,6 +322,15 @@ pub async fn serve(opts: Opts) -> NetavarkResult<()> {
                     return Err(NetavarkError::msg("Could not get parent from uds path"));
                 }
                 Some(f) => tokio::fs::create_dir_all(f).await?,
+            }
+            #[cfg(target_os = "freebsd")]
+            if uds_path.exists() {
+                if let Err(err) = std::os::unix::net::UnixStream::connect(&uds_path) {
+                    if err.kind() == std::io::ErrorKind::ConnectionRefused {
+                        warn!("Removing stale dhcp-proxy socket {}", uds_path.display());
+                        let _ = fs::remove_file(&uds_path);
+                    }
+                }
             }
             // Watch for signals after the uds path has been created, so that
             // the socket can be closed.
@@ -430,7 +481,7 @@ fn is_catch_empty<W: Write + Clear>(current_cache: Arc<Mutex<LeaseCache<W>>>) ->
 /// * `cache`: lease cache
 ///
 /// returns: Result<Lease, Status>
-async fn process_setup<W: Write + Clear>(
+async fn process_setup<W: ProxyCacheWriter>(
     network_config: NetworkConfig,
     timeout: u32,
     cache: Arc<Mutex<LeaseCache<W>>>,
@@ -454,11 +505,62 @@ async fn process_setup<W: Write + Clear>(
             let lease = service.get_lease().await?;
             let service_arc = Arc::new(tokio::sync::Mutex::new(service));
             let service_arc_clone = service_arc.clone();
+            #[cfg(not(target_os = "freebsd"))]
             let task_handle = tokio::spawn(process_client_stream(service_arc_clone));
+            #[cfg(target_os = "freebsd")]
+            let task_handle = {
+                let cache_stream = cache.clone();
+                let tasks_cleanup = tasks.clone();
+                let mac_cleanup = mac.to_string();
+                let service_arc_check = service_arc.clone();
+                let on_renew: Box<dyn Fn(&NetavarkLease) + Send> = {
+                    let cache_renew = cache.clone();
+                    let mac_renew = mac.to_string();
+                    Box::new(move |new_lease: &NetavarkLease| {
+                        if let Ok(mut guard) = cache_renew.lock() {
+                            let _ = guard.update_lease(&mac_renew, new_lease.clone());
+                        }
+                    })
+                };
+                tokio::spawn(async move {
+                    process_client_stream(service_arc_clone, on_renew).await;
+                    let was_current = {
+                        let mut guard = tasks_cleanup.lock().expect("lock tasks");
+                        if guard
+                            .get(&mac_cleanup)
+                            .is_some_and(|e| Arc::ptr_eq(&e.0, &service_arc_check))
+                        {
+                            guard.remove(&mac_cleanup);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if was_current {
+                        let _ = cache_stream
+                            .lock()
+                            .expect("Could not unlock cache. A thread was poisoned")
+                            .remove_lease(&mac_cleanup);
+                    }
+                })
+            };
+            #[cfg(not(target_os = "freebsd"))]
             tasks
                 .lock()
                 .expect("lock tasks")
                 .insert(mac.to_string(), (service_arc, task_handle.abort_handle()));
+            #[cfg(target_os = "freebsd")]
+            if let Some(old) = tasks.lock().expect("lock tasks").insert(
+                mac.to_string(),
+                (
+                    service_arc,
+                    task_handle.abort_handle(),
+                    ns_path.clone(),
+                    container_network_interface.clone(),
+                ),
+            ) {
+                old.1.abort();
+            }
             lease
         }
         //V6 TODO implement DHCPv6

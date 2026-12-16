@@ -204,13 +204,6 @@ pub fn get_ipam_addresses<'a>(
                 ipv6_enabled: false,
             }
         }
-        #[cfg(target_os = "freebsd")]
-        Some(constants::IPAM_DHCP) => {
-            return Err(NetavarkError::msg(
-                "dhcp ipam driver is unsupported on FreeBSD",
-            ));
-        }
-        #[cfg(not(target_os = "freebsd"))]
         Some(constants::IPAM_DHCP) => internal_types::IPAMAddresses {
             container_addresses: vec![],
             dhcp_enabled: true,
@@ -616,6 +609,31 @@ pub fn get_mtu_from_iface_attributes(attributes: &[LinkAttribute]) -> NetavarkRe
     ))
 }
 
+/// True on FreeBSD when `network` uses `--ipam-driver dhcp` without explicit
+/// network-level `--dns` servers.
+pub(crate) fn is_freebsd_dhcp_without_dns(network: &types::Network) -> bool {
+    #[cfg(target_os = "freebsd")]
+    {
+        network.network_dns_servers.is_none()
+            && network
+                .ipam_options
+                .as_ref()
+                .and_then(|m| m.get("driver"))
+                .is_some_and(|d| d == constants::IPAM_DHCP)
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        let _ = network;
+        false
+    }
+}
+
+/// Whether `aardvark-dns` should run for `network` (including Podman 5.x where
+/// Go creates network JSON with `dns_enabled: true` without calling `netavark create`).
+pub(crate) fn network_uses_aardvark_dns(network: &types::Network) -> bool {
+    network.dns_enabled && !is_freebsd_dhcp_without_dns(network)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -781,20 +799,7 @@ mod tests {
             static_mac: None,
             options: None,
         };
-        let res = get_ipam_addresses(&opts, &network);
-
-        #[cfg(target_os = "freebsd")]
-        match res {
-            Err(err) => assert_eq!(
-                err.to_string(),
-                "dhcp ipam driver is unsupported on FreeBSD"
-            ),
-            Ok(_) => panic!("expected dhcp ipam to be rejected on FreeBSD"),
-        }
-        #[cfg(not(target_os = "freebsd"))]
-        match res {
-            Ok(ipam) => assert!(ipam.dhcp_enabled),
-            Err(err) => panic!("unexpected error on non-FreeBSD: {err}"),
-        }
+        let ipam = get_ipam_addresses(&opts, &network).expect("dhcp ipam allowed");
+        assert!(ipam.dhcp_enabled);
     }
 }

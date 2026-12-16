@@ -63,14 +63,28 @@ struct in6_ndireq {
 // <net/if_bridgevar.h>
 const BRDGADD: libc::c_ulong = 0;
 const BRDGGIFS: libc::c_ulong = 6;
+const BRDGSIFPVID: libc::c_ulong = 31;
+const BRDGGFLAGS: libc::c_ulong = 34;
+const IFBRF_VLANFILTER: u32 = 1 << 0;
 
-/// `struct ifbreq`. BRDGADD reads only the member name; the rest of the
-/// 80 bytes are STP and port fields the kernel fills on get requests,
-/// kept as u32 for the C struct's alignment.
+/// `struct ifbreq` from `<net/if_bridgevar.h>`.
 #[repr(C)]
 struct ifbreq {
     ifbr_ifsname: [libc::c_char; IFNAMSIZ],
-    rest: [u32; 16],
+    ifbr_ifsflags: u32,
+    ifbr_stpflags: u32,
+    ifbr_path_cost: u32,
+    ifbr_portno: u8,
+    ifbr_priority: u8,
+    ifbr_proto: u8,
+    ifbr_role: u8,
+    ifbr_state: u8,
+    ifbr_addrcnt: u32,
+    ifbr_addrmax: u32,
+    ifbr_addrexceeded: u32,
+    ifbr_pvid: u16,
+    ifbr_vlanproto: u16,
+    pad: [u8; 28],
 }
 
 /// `struct ifbifconf`: the member list buffer for BRDGGIFS.
@@ -84,12 +98,7 @@ struct ifbifconf {
 pub fn bridge_members(bridge: &str) -> io::Result<Vec<String>> {
     let mut capacity = 16usize;
     loop {
-        let mut reqs: Vec<ifbreq> = (0..capacity)
-            .map(|_| ifbreq {
-                ifbr_ifsname: [0; IFNAMSIZ],
-                rest: [0; 16],
-            })
-            .collect();
+        let mut reqs: Vec<ifbreq> = (0..capacity).map(|_| unsafe { mem::zeroed() }).collect();
         let mut conf = ifbifconf {
             ifbic_len: (capacity * mem::size_of::<ifbreq>()) as u32,
             ifbic_buf: reqs.as_mut_ptr(),
@@ -212,14 +221,38 @@ pub fn move_to_jail(name: &str, jid: libc::c_int) -> io::Result<()> {
 }
 
 pub fn bridge_add_member(bridge: &str, member: &str) -> io::Result<()> {
-    let mut breq = ifbreq {
-        ifbr_ifsname: [0; IFNAMSIZ],
-        rest: [0; 16],
-    };
+    let mut breq: ifbreq = unsafe { mem::zeroed() };
     set_name(&mut breq.ifbr_ifsname, member)?;
     let mut drv: libc::ifdrv = unsafe { mem::zeroed() };
     set_name(&mut drv.ifd_name, bridge)?;
     drv.ifd_cmd = BRDGADD;
+    drv.ifd_len = mem::size_of::<ifbreq>();
+    drv.ifd_data = &mut breq as *mut _ as *mut libc::c_void;
+    ioctl(SIOCSDRVSPEC, &mut drv as *mut _ as *mut libc::c_void)
+}
+
+/// Return whether `ifconfig <bridge> vlanfilter` (`IFBRF_VLANFILTER`) is enabled.
+pub fn bridge_has_vlanfilter(bridge: &str) -> io::Result<bool> {
+    let mut flags: u32 = 0;
+    let mut drv: libc::ifdrv = unsafe { mem::zeroed() };
+    set_name(&mut drv.ifd_name, bridge)?;
+    drv.ifd_cmd = BRDGGFLAGS;
+    drv.ifd_len = mem::size_of::<u32>();
+    drv.ifd_data = &mut flags as *mut _ as *mut libc::c_void;
+    ioctl(SIOCGDRVSPEC, &mut drv as *mut _ as *mut libc::c_void)?;
+    Ok((flags & IFBRF_VLANFILTER) != 0)
+}
+
+/// Set the untagged PVID (`ifconfig <bridge> untagged <member> <pvid>`) on a
+/// bridge member port (`BRDGSIFPVID`). Callers validate `1..=4094` and
+/// `bridge_has_vlanfilter` beforehand.
+pub fn bridge_set_pvid(bridge: &str, member: &str, pvid: u16) -> io::Result<()> {
+    let mut breq: ifbreq = unsafe { mem::zeroed() };
+    set_name(&mut breq.ifbr_ifsname, member)?;
+    breq.ifbr_pvid = pvid;
+    let mut drv: libc::ifdrv = unsafe { mem::zeroed() };
+    set_name(&mut drv.ifd_name, bridge)?;
+    drv.ifd_cmd = BRDGSIFPVID;
     drv.ifd_len = mem::size_of::<ifbreq>();
     drv.ifd_data = &mut breq as *mut _ as *mut libc::c_void;
     ioctl(SIOCSDRVSPEC, &mut drv as *mut _ as *mut libc::c_void)
@@ -341,6 +374,7 @@ mod tests {
         assert_eq!(SIOCIFDESTROY, 0x8020_6979);
         assert_eq!(mem::size_of::<ifbreq>(), 80);
         assert_eq!(mem::align_of::<ifbreq>(), 4);
+        assert_eq!(mem::offset_of!(ifbreq, ifbr_pvid), 48);
         assert_eq!(mem::size_of::<nd_ifinfo>(), 56);
         assert_eq!(mem::size_of::<in6_ndireq>(), 72);
     }

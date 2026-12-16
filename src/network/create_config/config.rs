@@ -54,6 +54,13 @@ pub fn new_network(
         );
         network.dns_enabled = false;
     }
+    if crate::network::core_utils::is_freebsd_dhcp_without_dns(&network) {
+        log::debug!(
+            "dns disabled for network {:?} because ipam driver is set to dhcp",
+            network.name
+        );
+        network.dns_enabled = false;
+    }
     if network.network_dns_servers.is_some() && !network.dns_enabled {
         return Err(NetavarkError::msg(
             "cannot set NetworkDNSServers if DNS is not enabled for the network",

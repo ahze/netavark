@@ -4,12 +4,18 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 // Where the cache and socket are stored by default
+#[cfg(target_os = "linux")]
 pub const NETAVARK_PROXY_RUN_DIR: &str = "/run/podman";
+#[cfg(not(target_os = "linux"))]
+pub const NETAVARK_PROXY_RUN_DIR: &str = "/var/run/podman";
 
 pub const NETAVARK_PROXY_RUN_DIR_ENV: &str = "NETAVARK_PROXY_RUN_DIR_ENV";
 
 // Default UDS path for gRPC to communicate on.
+#[cfg(target_os = "linux")]
 pub const DEFAULT_UDS_PATH: &str = "/run/podman/nv-proxy.sock";
+#[cfg(not(target_os = "linux"))]
+pub const DEFAULT_UDS_PATH: &str = "/var/run/podman/nv-proxy.sock";
 // Default configuration directory.
 pub const DEFAULT_CONFIG_DIR: &str = "";
 // Default Network configuration path

@@ -1,10 +1,12 @@
 use std::{net::Ipv4Addr, sync::Arc};
 
-use crate::network::{
-    netlink,
-    netlink_route::{LinkID, NetlinkRoute, Route},
-};
+#[cfg(target_os = "freebsd")]
+use super::freebsd_dhcp::{DhcpV4Client, DhcpV4Lease as MozimV4Lease, FreebsdDhcpErrorKind};
+use crate::network::netlink_route::{LinkID, Route};
+#[cfg(target_os = "linux")]
+use crate::network::{netlink, netlink_route::NetlinkRoute};
 use log::debug;
+#[cfg(target_os = "linux")]
 use mozim::{DhcpV4Client, DhcpV4Config, DhcpV4Lease as MozimV4Lease, DhcpV4State};
 use netlink_packet_route::route::RouteType;
 use tokio::sync::Mutex;
@@ -52,6 +54,7 @@ pub struct DhcpV4Service {
     previous_lease: Option<MozimV4Lease>,
 }
 
+#[cfg(target_os = "linux")]
 impl DhcpV4Service {
     pub async fn new(nc: NetworkConfig, timeout: u32) -> Result<Self, DhcpServiceError> {
         let mut config = DhcpV4Config::new_proxy(&nc.host_iface, &nc.container_mac_addr)
@@ -178,6 +181,74 @@ impl DhcpV4Service {
     }
 }
 
+#[cfg(target_os = "freebsd")]
+impl DhcpV4Service {
+    pub async fn new(nc: NetworkConfig, timeout: u32) -> Result<Self, DhcpServiceError> {
+        let client = DhcpV4Client::new(
+            &nc.ns_path,
+            &nc.container_iface,
+            &nc.container_mac_addr,
+            &nc.host_name,
+            timeout,
+        )
+        .await
+        .map_err(map_freebsd_dhcp_err)?;
+
+        Ok(Self {
+            client,
+            network_config: nc,
+            previous_lease: None,
+        })
+    }
+
+    pub async fn get_lease(&mut self) -> Result<NetavarkLease, DhcpServiceError> {
+        let lease = self.client.run().await.map_err(map_freebsd_dhcp_err)?;
+        let nv_lease = self.to_netavark_lease(&lease);
+        debug!(
+            "found a lease for {:?}, {:?}",
+            self.network_config.container_mac_addr, nv_lease
+        );
+        self.previous_lease = Some(lease);
+        Ok(nv_lease)
+    }
+
+    fn to_netavark_lease(&self, lease: &MozimV4Lease) -> NetavarkLease {
+        let mut nv = <NetavarkLease as From<MozimV4Lease>>::from(lease.clone());
+        if !self.network_config.domain_name.is_empty() {
+            nv.add_domain_name(&self.network_config.domain_name);
+        }
+        nv.add_mac_address(&self.network_config.container_mac_addr);
+        nv
+    }
+
+    pub async fn release_lease(&mut self) -> Result<(), DhcpServiceError> {
+        if self.previous_lease.is_some() {
+            debug!(
+                "Attempting to release lease for MAC: {}",
+                self.network_config.container_mac_addr
+            );
+            self.client.release().map_err(map_freebsd_dhcp_err)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(target_os = "freebsd")]
+fn map_freebsd_dhcp_err(err: super::freebsd_dhcp::FreebsdDhcpError) -> DhcpServiceError {
+    match err.kind() {
+        FreebsdDhcpErrorKind::Timeout => DhcpServiceError::new(Timeout, err.to_string()),
+        FreebsdDhcpErrorKind::InvalidArgument => {
+            DhcpServiceError::new(InvalidArgument, err.to_string())
+        }
+        FreebsdDhcpErrorKind::NoLease => DhcpServiceError::new(NoLease, err.to_string()),
+        FreebsdDhcpErrorKind::Detached => {
+            DhcpServiceError::new(DhcpServiceErrorKind::LeaseExpired, err.to_string())
+        }
+        FreebsdDhcpErrorKind::Io => DhcpServiceError::new(Bug, err.to_string()),
+    }
+}
+
 impl std::fmt::Display for DhcpServiceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.msg)
@@ -196,6 +267,7 @@ impl From<DhcpServiceError> for Status {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub async fn process_client_stream(service_arc: Arc<Mutex<DhcpV4Service>>) {
     let mut client = service_arc.lock().await;
     loop {
@@ -251,6 +323,69 @@ pub async fn process_client_stream(service_arc: Arc<Mutex<DhcpV4Service>>) {
         }
     }
 }
+#[cfg(target_os = "freebsd")]
+pub async fn process_client_stream(
+    service_arc: Arc<Mutex<DhcpV4Service>>,
+    on_renew: Box<dyn Fn(&NetavarkLease) + Send>,
+) {
+    let mut client = service_arc.lock().await;
+    loop {
+        match client.client.run().await {
+            Ok(lease) => {
+                log::info!(
+                    "got new lease for mac {}: {:?}",
+                    client.network_config.container_mac_addr,
+                    lease
+                );
+                if let Some(old_lease) = client.previous_lease.clone() {
+                    if old_lease.yiaddr != lease.yiaddr
+                        || old_lease.subnet_mask != lease.subnet_mask
+                        || old_lease.gateways != lease.gateways
+                    {
+                        log::info!(
+                            "ip or gateway for mac {} changed, update address",
+                            client.network_config.container_mac_addr
+                        );
+                        let ns = client.network_config.ns_path.clone();
+                        let iface = client.network_config.container_iface.clone();
+                        let no_def_rt = client.network_config.no_default_route;
+                        let new_clone = lease.clone();
+                        // `open_netlink_sockets` forks a helper to attach to the VNET jail;
+                        // run on the blocking pool so Tokio workers never block on `waitpid`.
+                        match tokio::task::spawn_blocking(move || {
+                            update_lease_ip(&ns, &iface, &old_lease, &new_clone, no_def_rt)
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => log::error!("{err}"),
+                            Err(err) => log::error!("join update_lease_ip: {err}"),
+                        }
+                    }
+                }
+                let nv_lease = client.to_netavark_lease(&lease);
+                on_renew(&nv_lease);
+                client.previous_lease = Some(lease);
+            }
+            Err(err) if err.kind() == FreebsdDhcpErrorKind::Detached => {
+                debug!(
+                    "DHCPv4 interface detached for {}: {err}",
+                    client.network_config.container_mac_addr
+                );
+                break;
+            }
+            Err(err) => {
+                log::error!(
+                    "Failed to renew DHCPv4 lease for {}: {err}",
+                    client.network_config.container_mac_addr
+                );
+                client.client.clean_up();
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
+
 fn update_lease_ip(
     netns: &str,
     interface: &str,
