@@ -180,6 +180,14 @@ impl driver::NetworkDriver for Bridge<'_> {
         let outbound_addr6: Option<Ipv6Addr> =
             parse_option(&self.info.network.options, OPTION_OUTBOUND_ADDR6)?;
 
+        #[cfg(target_os = "freebsd")]
+        if matches!(mode, BridgeMode::Managed)
+            && !self.info.network.internal
+            && self.info.firewall.driver_name() == crate::firewall::PF
+        {
+            crate::firewall::pf::validate_port_mappings(self.info.port_mappings)?;
+        }
+
         self.data = Some(InternalData {
             bridge_interface_name: bridge_name,
             container_interface_name: self.info.per_network_opts.interface_name.clone(),
@@ -439,6 +447,23 @@ impl<'a> Bridge<'a> {
             // sysctls do not stop IPv6 forwarding, so isolation must be enforced
             // with drop rules.
             self.setup_firewall(data)?
+        } else {
+            #[cfg(target_os = "freebsd")]
+            if self.info.dns_port != 53 && self.info.firewall.driver_name() == crate::firewall::PF {
+                if let Some(ref entry) = aardvark_entry {
+                    if std::path::Path::new("/dev/pf").exists() {
+                        self.setup_unmanaged_dns_redirect(
+                            &data.ipam.container_addresses,
+                            &entry.network_gateways,
+                        )?;
+                    } else {
+                        log::warn!(
+                            "/dev/pf is not present; skipping unmanaged bridge DNS redirect to port {}",
+                            self.info.dns_port
+                        );
+                    }
+                }
+            }
         }
         if let Some(w) = sysctl_writer {
             w.commit();
@@ -566,6 +591,11 @@ impl<'a> Bridge<'a> {
                     }
                 }
             }
+        } else {
+            #[cfg(target_os = "freebsd")]
+            if let Err(err) = self.teardown_unmanaged_dns_redirect() {
+                error_list.push(err);
+            }
         }
 
         // 3. Delete the bridge interface LAST
@@ -658,6 +688,103 @@ impl<'a> Bridge<'a> {
         Ok((sn, spf))
     }
 
+    #[cfg(target_os = "freebsd")]
+    fn first_container_ips(addrs: &[IpNet]) -> (Option<IpAddr>, Option<IpAddr>) {
+        let mut addr_v4 = None;
+        let mut addr_v6 = None;
+        for net in addrs {
+            match net {
+                IpNet::V4(v4) if addr_v4.is_none() => addr_v4 = Some(IpAddr::V4(v4.addr())),
+                IpNet::V6(v6) if addr_v6.is_none() => addr_v6 = Some(IpAddr::V6(v6.addr())),
+                _ => {}
+            }
+        }
+        (addr_v4, addr_v6)
+    }
+
+    #[cfg(target_os = "freebsd")]
+    fn setup_unmanaged_dns_redirect(
+        &self,
+        container_addresses: &[IpNet],
+        bind_addrs: &Vec<IpAddr>,
+    ) -> NetavarkResult<()> {
+        let id_network_hash =
+            CoreUtils::create_network_hash(&self.info.network.name, MAX_HASH_SIZE);
+        let (container_ip_v4, container_ip_v6) = Self::first_container_ips(container_addresses);
+        let spf = PortForwardConfig {
+            container_id: self.info.container_id.clone(),
+            network_id: self.info.network.id.clone(),
+            port_mappings: &None,
+            network_name: self.info.network.name.clone(),
+            network_hash_name: id_network_hash,
+            container_ip_v4,
+            subnet_v4: None,
+            container_ip_v6,
+            subnet_v6: None,
+            dns_port: self.info.dns_port,
+            dns_server_ips: bind_addrs,
+            internal: true,
+            snat_all: false,
+        };
+        if !self.info.rootless {
+            crate::firewall::state::write_port_fw_config(
+                self.info.config_dir,
+                &self.info.network.id,
+                self.info.container_id,
+                self.info.firewall.driver_name(),
+                &spf,
+            )?;
+        }
+        self.info.firewall.setup_port_forward(spf)
+    }
+
+    #[cfg(target_os = "freebsd")]
+    fn teardown_unmanaged_dns_redirect(&self) -> NetavarkResult<()> {
+        let id_network_hash =
+            CoreUtils::create_network_hash(&self.info.network.name, MAX_HASH_SIZE);
+        let ipam_addrs;
+        let addrs: &[IpNet] = match &self.data {
+            Some(d) => &d.ipam.container_addresses,
+            None => {
+                ipam_addrs = get_ipam_addresses(self.info.per_network_opts, self.info.network)
+                    .map(|i| i.container_addresses)
+                    .unwrap_or_default();
+                &ipam_addrs
+            }
+        };
+        let (container_ip_v4, container_ip_v6) = Self::first_container_ips(addrs);
+        let empty = Vec::new();
+        let spf = PortForwardConfig {
+            container_id: self.info.container_id.clone(),
+            network_id: self.info.network.id.clone(),
+            port_mappings: &None,
+            network_name: self.info.network.name.clone(),
+            network_hash_name: id_network_hash,
+            container_ip_v4,
+            subnet_v4: None,
+            container_ip_v6,
+            subnet_v6: None,
+            dns_port: self.info.dns_port,
+            dns_server_ips: &empty,
+            internal: true,
+            snat_all: false,
+        };
+        if !self.info.rootless {
+            remove_fw_config(
+                self.info.config_dir,
+                &self.info.network.id,
+                self.info.container_id,
+                false,
+            )?;
+        }
+        self.info
+            .firewall
+            .teardown_port_forward(TeardownPortForward {
+                config: spf,
+                complete_teardown: false,
+            })
+    }
+
     #[cfg(not(target_os = "linux"))]
     fn destroy_orphaned_epairs(&self, bridge_name: &str, error_list: &mut NetavarkErrorList) {
         if self.info.container_id.is_empty() {
@@ -740,6 +867,8 @@ impl<'a> Bridge<'a> {
         let container_ip_v4 = spf.container_ip_v4;
         #[cfg(target_os = "linux")]
         let container_ip_v6 = spf.container_ip_v6;
+        #[cfg(target_os = "freebsd")]
+        let freebsd_ips = (spf.container_ip_v4, spf.container_ip_v6);
 
         self.info.firewall.setup_port_forward(spf)?;
 
@@ -748,6 +877,15 @@ impl<'a> Bridge<'a> {
             // Flush stale UDP conntrack entries to prevent dropped packets.
             // See the function's doc comment for more details.
             flush_udp_conntrack(port_mappings, container_ip_v4, container_ip_v6)?;
+        }
+        #[cfg(target_os = "freebsd")]
+        if !self.info.network.internal {
+            crate::firewall::pf::flush_stale_container_states(
+                self.info.firewall.driver_name(),
+                self.info.config_dir,
+                freebsd_ips.0,
+                freebsd_ips.1,
+            );
         }
 
         Ok(())
@@ -1040,6 +1178,21 @@ fn create_interfaces(
                 let bridge_res = (|| -> NetavarkResult<(u32, u32, Option<Vec<u8>>)> {
                     // Note sysctls must be written after the bridge is created
                     sw.write_sysctls()?;
+
+                    #[cfg(not(target_os = "linux"))]
+                    if data.ipam.ipv6_enabled {
+                        wrap!(
+                            crate::network::freebsd::configure_ipv6_nd(
+                                &data.bridge_interface_name,
+                                true,
+                                true,
+                            ),
+                            format!(
+                                "configure ipv6 nd flags on bridge {}",
+                                data.bridge_interface_name
+                            )
+                        )?;
+                    }
 
                     let link = host
                         .get_link(LinkID::Name(data.bridge_interface_name.to_string()))
@@ -1338,12 +1491,27 @@ fn create_veth_pair<'fd>(
             format!("move {b} into the jail")
         )?;
         let (from, to) = (b.clone(), data.container_interface_name.clone());
+        let managed = matches!(data.mode, BridgeMode::Managed);
+        let ipv6_enabled = data.ipam.ipv6_enabled;
         netns_fd.run(move || {
             wrap!(
                 freebsd::rename_interface(&from, &to),
                 format!("rename {from} to {to} in the jail")
-            )
+            )?;
+            if managed {
+                wrap!(
+                    freebsd::configure_ipv6_nd(&to, ipv6_enabled, true),
+                    format!("configure ipv6 nd flags on {to} in the jail")
+                )?;
+            }
+            Ok(())
         })?;
+        if managed && ipv6_enabled {
+            wrap!(
+                freebsd::configure_ipv6_nd(&host_name, true, true),
+                format!("configure ipv6 nd flags on {host_name}")
+            )?;
+        }
         wrap!(
             freebsd::bridge_add_member(&data.bridge_interface_name, &host_name),
             format!("add {host_name} to bridge {}", data.bridge_interface_name)

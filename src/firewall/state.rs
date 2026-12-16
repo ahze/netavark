@@ -171,6 +171,45 @@ pub fn write_fw_config(
     Ok(())
 }
 
+/// Store only a per-container port/DNS redirect config without registering a
+/// managed network config (used for `mode=unmanaged` DNS port redirects).
+#[cfg(target_os = "freebsd")]
+pub fn write_port_fw_config(
+    config_dir: &Path,
+    network_id: &str,
+    container_id: &str,
+    fw_driver: &str,
+    port_conf: &PortForwardConfig,
+) -> NetavarkResult<()> {
+    let paths = get_file_paths(config_dir, network_id, container_id, true)?;
+    fs_err!(
+        File::create,
+        &paths.fw_driver_file,
+        "create firewall-driver file"
+    )?
+    .write_all(fw_driver.as_bytes())
+    .map_err(|err| NetavarkError::wrap("failed to write firewall-driver file", err.into()))?;
+    write_json_atomic(&paths.port_conf_file, &port_conf, "port config")
+}
+
+#[cfg(target_os = "freebsd")]
+fn write_json_atomic<T: serde::Serialize>(dest: &Path, val: &T, label: &str) -> NetavarkResult<()> {
+    let json = serde_json::to_vec(val)?;
+    let fname = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let tmp = dest.with_file_name(format!(".{fname}.tmp"));
+    fs_err!(File::create, &tmp, &format!("create {label}"))?
+        .write_all(&json)
+        .map_err(|err| {
+            NetavarkError::wrap(format!("write {label} {:?}", tmp.display()), err.into())
+        })?;
+    fs::rename(&tmp, dest).map_err(|err| {
+        NetavarkError::wrap(format!("rename {label} {:?}", dest.display()), err.into())
+    })
+}
+
 /// Remove firewall config files.
 /// On firewall teardown remove the specific config files again so the
 /// firewalld reload service does not keep using them.
@@ -319,6 +358,9 @@ pub fn enable_container_port_snat(
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        if name.starts_with('.') {
+            continue;
+        }
         if name
             .split_once('_')
             .is_none_or(|(_, cid)| cid != container_id)
@@ -334,8 +376,7 @@ pub fn enable_container_port_snat(
             continue;
         }
         conf.snat_all = true;
-        let f = fs_err!(File::create, &path, "update port config")?;
-        serde_json::to_writer(f, &conf)?;
+        write_json_atomic(&path, &conf, "port config")?;
         fw_driver.setup_port_forward((&conf).into())?;
     }
     Ok(())
