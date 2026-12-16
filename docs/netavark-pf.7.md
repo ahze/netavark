@@ -43,8 +43,10 @@ The setting only takes effect when pf is enabled after it.
 At boot, `/etc/sysctl.conf` is applied before the pf module is loaded unless the loader loads it, which is what `pf_load=YES` does.
 If pf is already running, disable and enable it again after changing the setting (`pfctl -d; pfctl -e`).
 Without it, connections from the host to a published port on a local address time out, while connections from other hosts work.
+Do not use `set skip on lo` or `set skip on lo0` in `pf.conf`: `set skip` bypasses `pf` translation (`rdr-anchor`) on `lo0` before redirects are evaluated, breaking host connections to `127.0.0.1` and local host IPs even when `net.pf.filter_local=1` is set (use `pass on lo0` instead if your ruleset blocks by default).
 
 Netavark enables IP forwarding (`net.inet.ip.forwarding`, and `net.inet6.ip6.forwarding` for IPv6 networks) when it sets up a network.
+On hosts that configure their own external IPv6 address via SLAAC Router Advertisements, also set `net.inet6.ip6.rfc6204w3=1` in `/etc/sysctl.conf` so enabling `net.inet6.ip6.forwarding` does not cause the host to ignore RAs.
 
 `aardvark-dns` binds port 53 on each network's gateway address.
 If a resolver on the host is bound to `*:53` (for example `dnsmasq` or `unbound`), `aardvark-dns` fails to bind (`Address already in use`) and podman reports `"aardvark-dns failed to start"`.
@@ -56,10 +58,10 @@ Set `dns_bind_port` before starting containers; if it is changed while container
 ### Rules
 
 Each network gets an anchor named after the network (`netavark/<hash>`).
-It holds the outbound NAT on the interface of the host's default route, and the isolation rules when the network is internal or has the `isolate` option.
+It holds per-family outbound NAT on the interface of that family's default route (skipped cleanly if the host has no default route for that family), and the isolation rules when the network is internal or has the `isolate` option.
 Each container with published ports gets an anchor named after the network and the container ID (`netavark/<hash>-<id>`).
-It holds `rdr pass ... tag netavark-rdr` rules that redirect the host ports to the container, a NAT rule on the bridge so that the container itself and the host's loopback can reach the published ports (widened to all sources when the container has additional networks or `no_default_route`, so replies return through the bridge), and a `pass out quick` rule on the bridge matching `tagged netavark-rdr` so outbound bridge state permits replies from isolated networks.
-When DNS is enabled, port 53 on the gateway is redirected to aardvark-dns.
+It holds `rdr pass ... tag netavark-rdr` rules that redirect the host ports to the container (`0.0.0.0` scoped to IPv4, `::` scoped to IPv6, and loopback host IPs scoped to `lo0`), a NAT rule on the bridge so that the container itself and the host's loopback can reach the published ports (widened to all sources when the container has additional networks or `no_default_route`, so replies return through the bridge), and a `pass out quick` rule on the bridge matching `tagged netavark-rdr` so outbound bridge state permits replies from isolated networks.
+When `dns_bind_port` is set to a port other than 53, per-container port-53 redirects (`from <container_ip>`) are placed in an early `netavark/00-<hash>-<id>` anchor so they always evaluate before any container's published port-53 rule without intercepting host or LAN DNS queries.
 
 Each isolated network anchor carries its own `table <isolated>` listing the subnets of the peer Netavark networks it may not reach (`isolate=strict` lists every other Netavark subnet; `isolate=true` lists the subnets of other isolated networks).
 Netavark updates the `<isolated>` tables across active network anchors whenever a network is set up or torn down.
@@ -72,8 +74,7 @@ The anchors can be listed with:
 # pfctl -s Anchors -a netavark
 ```
 
-When a network is removed, its rules, NAT rules, and `<isolated>` table are flushed, leaving the anchor empty (though pf still keeps empty sub-anchor entries listed until the host reboots).
-This is harmless.
+When a container or network is removed, matching `pf` states for the container's addresses are killed and its rules, NAT rules, and `<isolated>` table are flushed; `pf`'s background purge thread then removes the empty sub-anchor on its next purge interval (10 seconds by default).
 
 ### Reloading pf
 
@@ -91,6 +92,7 @@ A bridge network created with `-o mode=unmanaged --interface-name <host_bridge>`
 Netavark adds each container's `epair` interface to that bridge without creating the bridge, assigning a gateway, adding outbound NAT, or adding the subnet to `<isolated>` tables.
 Default `host-local` IPAM (`--subnet`, `--ip`, `--ip-range`, `--mac-address`) gives containers routable LAN addresses on that bridge; with `--ipam-driver none`, address assignment is left to inside the container.
 If the host bridge has no IP address of its own, pass `--disable-dns` when creating the network (otherwise `aardvark-dns` has no address on the bridge to bind to).
+When DNS is enabled on an unmanaged bridge and `dns_bind_port` is set to a port other than 53, Netavark installs a `netavark/00-<hash>-<id>` redirect scoped to each container's address so host or LAN resolvers listening on port 53 are unaffected.
 
 ### Plugin Drivers
 
@@ -99,7 +101,8 @@ The `<netns>` argument passed to `setup` and `teardown` is the container's VNET 
 
 ### Limitations
 
-Port forwarding via the IPv6 localhost address (`::1`) is not supported, as on Linux.
+Connecting from the host itself to a published port via the IPv6 loopback address (`[::1]:port`) is dropped by FreeBSD's RFC 4291 loopback scope check on return packets (`ip6s_badscope`); connect via `127.0.0.1`, the bridge gateway IPv6 address, or a non-loopback host IPv6 address instead.
+FreeBSD `pf` does not rewrite SCTP destination ports on `rdr`, so SCTP port mappings require matching host and container port numbers.
 The `dhcp` IPAM driver (`netavark-dhcp-proxy`) is not supported on FreeBSD; use `host-local` IPAM, a plugin driver, or `--ipam-driver none`.
 
 ## SEE ALSO

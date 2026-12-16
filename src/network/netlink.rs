@@ -148,7 +148,22 @@ where
             let mut buffer = &self.buffer[..size];
 
             loop {
-                let rx_packet: NetlinkMessage<P::Message> = NetlinkMessage::deserialize(buffer)
+                #[cfg(not(target_os = "linux"))]
+                let orig_len = NetlinkBuffer::new_checked(buffer)
+                    .map_err(|e| {
+                        NetavarkError::Message(format!(
+                            "failed to deserialize netlink message: {e}",
+                        ))
+                    })?
+                    .length() as usize;
+                #[cfg(not(target_os = "linux"))]
+                let pkt_cow = strip_freebsd_nlas(&buffer[..orig_len]);
+                #[cfg(not(target_os = "linux"))]
+                let pkt_bytes: &[u8] = &pkt_cow;
+                #[cfg(target_os = "linux")]
+                let pkt_bytes: &[u8] = buffer;
+
+                let rx_packet: NetlinkMessage<P::Message> = NetlinkMessage::deserialize(pkt_bytes)
                     .map_err(|e| {
                         NetavarkError::Message(format!(
                             "failed to deserialize netlink message: {e}",
@@ -191,7 +206,10 @@ where
                     _ => {}
                 };
 
+                #[cfg(target_os = "linux")]
                 let len = rx_packet.header.length as usize;
+                #[cfg(not(target_os = "linux"))]
+                let len = ((orig_len + 3) & !3).min(buffer.len());
                 if buffer.len() == len || len == 0 {
                     break;
                 }
@@ -267,6 +285,71 @@ fn normalize_errno(mut e: netlink_packet_core::ErrorMessage) -> netlink_packet_c
     e
 }
 
+/// FreeBSD's `RTM_NEWADDR` (`IFA_FREEBSD = 11`) and `RTM_NEWLINK`
+/// (`IFLA_FREEBSD = 64`, `IFLA_FREEBSD_VF = 65`) reuse attribute numbers that
+/// `netlink-packet-route` assigns to Linux-specific typed attributes
+/// (`IFA_PROTO`, `IFLA_GRO_IPV4_MAX_SIZE`, `IFLA_DPLL_PIN`) with incompatible
+/// lengths, causing deserialization failures. Strip those FreeBSD-only vendor
+/// nested containers before handing the message to `netlink-packet-route`.
+#[cfg(not(target_os = "linux"))]
+fn strip_freebsd_nlas(msg: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    use std::borrow::Cow;
+    const NLMSG_HDRLEN: usize = 16;
+    const RTM_NEWLINK: u16 = 16;
+    const RTM_NEWADDR: u16 = 20;
+    const NLA_TYPE_MASK: u16 = 0x3fff;
+
+    if msg.len() < NLMSG_HDRLEN {
+        return Cow::Borrowed(msg);
+    }
+    let nlmsg_type = u16::from_ne_bytes([msg[4], msg[5]]);
+    let (nla_start, drop_kinds): (usize, &[u16]) = match nlmsg_type {
+        RTM_NEWLINK => (NLMSG_HDRLEN + 16, &[64, 65]),
+        RTM_NEWADDR => (NLMSG_HDRLEN + 8, &[11]),
+        _ => return Cow::Borrowed(msg),
+    };
+    if msg.len() <= nla_start {
+        return Cow::Borrowed(msg);
+    }
+
+    let mut pos = nla_start;
+    let mut needs_strip = false;
+    while pos + 4 <= msg.len() {
+        let nla_len = u16::from_ne_bytes([msg[pos], msg[pos + 1]]) as usize;
+        let nla_kind = u16::from_ne_bytes([msg[pos + 2], msg[pos + 3]]) & NLA_TYPE_MASK;
+        if nla_len < 4 || pos + nla_len > msg.len() {
+            return Cow::Borrowed(msg);
+        }
+        if drop_kinds.contains(&nla_kind) {
+            needs_strip = true;
+            break;
+        }
+        pos += (nla_len + 3) & !3;
+    }
+    if !needs_strip {
+        return Cow::Borrowed(msg);
+    }
+
+    let mut out = Vec::with_capacity(msg.len());
+    out.extend_from_slice(&msg[..nla_start]);
+    pos = nla_start;
+    while pos + 4 <= msg.len() {
+        let nla_len = u16::from_ne_bytes([msg[pos], msg[pos + 1]]) as usize;
+        let nla_kind = u16::from_ne_bytes([msg[pos + 2], msg[pos + 3]]) & NLA_TYPE_MASK;
+        if nla_len < 4 || pos + nla_len > msg.len() {
+            break;
+        }
+        let aligned = ((nla_len + 3) & !3).min(msg.len() - pos);
+        if !drop_kinds.contains(&nla_kind) {
+            out.extend_from_slice(&msg[pos..pos + aligned]);
+        }
+        pos += aligned;
+    }
+    let new_len = out.len() as u32;
+    out[0..4].copy_from_slice(&new_len.to_ne_bytes());
+    Cow::Owned(out)
+}
+
 fn scan_for_dump_end(mut buffer: &[u8]) -> NetavarkResult<bool> {
     while !buffer.is_empty() {
         let hdr = NetlinkBuffer::new_checked(buffer).map_err(|e| {
@@ -336,5 +419,40 @@ mod tests {
         let mut buffer = header(16, RTM_NEWROUTE);
         buffer[0..4].copy_from_slice(&100u32.to_ne_bytes());
         assert!(scan_for_dump_end(&buffer).is_err());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn strips_colliding_freebsd_nlas_and_dumps_host_addresses() {
+        // Synthetic FreeBSD IPv4 RTM_NEWADDR (type 20) carrying IFA_LOCAL (2) + empty IFA_FREEBSD (11).
+        let mut raw = vec![0u8; 36];
+        raw[0..4].copy_from_slice(&36u32.to_ne_bytes());
+        raw[4..6].copy_from_slice(&20u16.to_ne_bytes()); // RTM_NEWADDR
+        raw[16] = libc::AF_INET as u8;
+        raw[17] = 24;
+        raw[20..24].copy_from_slice(&1u32.to_ne_bytes());
+        // IFA_ADDRESS (1), len=8, 10.204.3.1
+        raw[24..26].copy_from_slice(&8u16.to_ne_bytes());
+        raw[26..28].copy_from_slice(&1u16.to_ne_bytes());
+        raw[28..32].copy_from_slice(&[10, 204, 3, 1]);
+        // Empty IFA_FREEBSD (0x8000 | 11), len=4 (collides with Linux IFA_PROTO=11)
+        raw[32..34].copy_from_slice(&4u16.to_ne_bytes());
+        raw[34..36].copy_from_slice(&(0x8000u16 | 11).to_ne_bytes());
+
+        let cleaned = strip_freebsd_nlas(&raw);
+        assert_eq!(cleaned.len(), 32);
+        let parsed =
+            NetlinkMessage::<netlink_packet_route::RouteNetlinkMessage>::deserialize(&cleaned)
+                .expect("deserialize stripped RTM_NEWADDR");
+        assert!(matches!(
+            parsed.payload,
+            NetlinkPayload::InnerMessage(netlink_packet_route::RouteNetlinkMessage::NewAddress(_))
+        ));
+
+        // Live kernel dump_addresses on this FreeBSD host must succeed without hanging.
+        let mut sock =
+            Socket::<crate::network::netlink_route::NetlinkRoute>::new().expect("open netlink");
+        let addrs = sock.dump_addresses(None).expect("dump_addresses(None)");
+        assert!(!addrs.is_empty());
     }
 }

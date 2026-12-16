@@ -26,11 +26,39 @@ const fn ioc(inout: libc::c_ulong, num: libc::c_ulong, len: usize) -> libc::c_ul
 const SIOCSIFNAME: libc::c_ulong = ioc(IOC_IN, 40, mem::size_of::<libc::ifreq>());
 const SIOCSIFDESCR: libc::c_ulong = ioc(IOC_IN, 41, mem::size_of::<libc::ifreq>());
 const SIOCGIFDESCR: libc::c_ulong = ioc(IOC_IN | IOC_OUT, 42, mem::size_of::<libc::ifreq>());
+const SIOCSIFINFO_FLAGS: libc::c_ulong = ioc(IOC_IN | IOC_OUT, 87, mem::size_of::<in6_ndireq>());
 const SIOCSIFVNET: libc::c_ulong = ioc(IOC_IN | IOC_OUT, 90, mem::size_of::<libc::ifreq>());
+const SIOCGIFINFO_IN6: libc::c_ulong = ioc(IOC_IN | IOC_OUT, 108, mem::size_of::<in6_ndireq>());
 const SIOCIFDESTROY: libc::c_ulong = ioc(IOC_IN, 121, mem::size_of::<libc::ifreq>());
 const SIOCGDRVSPEC: libc::c_ulong = ioc(IOC_IN | IOC_OUT, 123, mem::size_of::<libc::ifdrv>());
 const SIOCSDRVSPEC: libc::c_ulong = ioc(IOC_IN, 123, mem::size_of::<libc::ifdrv>());
 const SIOCIFCREATE2: libc::c_ulong = ioc(IOC_IN | IOC_OUT, 124, mem::size_of::<libc::ifreq>());
+
+// <netinet6/nd6.h>
+const ND6_IFF_ACCEPT_RTADV: u32 = 0x2;
+const ND6_IFF_NO_DAD: u32 = 0x100;
+
+#[repr(C)]
+struct nd_ifinfo {
+    linkmtu: u32,
+    maxmtu: u32,
+    basereachable: u32,
+    reachable: u32,
+    retrans: u32,
+    flags: u32,
+    recalctm: libc::c_int,
+    chlim: u8,
+    initialized: u8,
+    randomseed0: [u8; 8],
+    randomseed1: [u8; 8],
+    randomid: [u8; 8],
+}
+
+#[repr(C)]
+struct in6_ndireq {
+    ifname: [libc::c_char; IFNAMSIZ],
+    ndi: nd_ifinfo,
+}
 
 // <net/if_bridgevar.h>
 const BRDGADD: libc::c_ulong = 0;
@@ -54,32 +82,34 @@ struct ifbifconf {
 
 /// The names of a bridge's member interfaces.
 pub fn bridge_members(bridge: &str) -> io::Result<Vec<String>> {
-    let mut drv: libc::ifdrv = unsafe { mem::zeroed() };
-    set_name(&mut drv.ifd_name, bridge)?;
-    drv.ifd_cmd = BRDGGIFS;
-    drv.ifd_len = mem::size_of::<ifbifconf>();
-    // First call with no buffer: the kernel reports the size it needs.
-    let mut conf = ifbifconf {
-        ifbic_len: 0,
-        ifbic_buf: std::ptr::null_mut(),
-    };
-    drv.ifd_data = &mut conf as *mut _ as *mut libc::c_void;
-    ioctl(SIOCGDRVSPEC, &mut drv as *mut _ as *mut libc::c_void)?;
-    let count = conf.ifbic_len as usize / mem::size_of::<ifbreq>();
-    let mut reqs: Vec<ifbreq> = (0..count)
-        .map(|_| ifbreq {
-            ifbr_ifsname: [0; IFNAMSIZ],
-            rest: [0; 16],
-        })
-        .collect();
-    conf.ifbic_buf = reqs.as_mut_ptr();
-    ioctl(SIOCGDRVSPEC, &mut drv as *mut _ as *mut libc::c_void)?;
-    let count = conf.ifbic_len as usize / mem::size_of::<ifbreq>();
-    Ok(reqs
-        .iter()
-        .take(count)
-        .map(|r| name_from(&r.ifbr_ifsname))
-        .collect())
+    let mut capacity = 16usize;
+    loop {
+        let mut reqs: Vec<ifbreq> = (0..capacity)
+            .map(|_| ifbreq {
+                ifbr_ifsname: [0; IFNAMSIZ],
+                rest: [0; 16],
+            })
+            .collect();
+        let mut conf = ifbifconf {
+            ifbic_len: (capacity * mem::size_of::<ifbreq>()) as u32,
+            ifbic_buf: reqs.as_mut_ptr(),
+        };
+        let mut drv: libc::ifdrv = unsafe { mem::zeroed() };
+        set_name(&mut drv.ifd_name, bridge)?;
+        drv.ifd_cmd = BRDGGIFS;
+        drv.ifd_len = mem::size_of::<ifbifconf>();
+        drv.ifd_data = &mut conf as *mut _ as *mut libc::c_void;
+        ioctl(SIOCGDRVSPEC, &mut drv as *mut _ as *mut libc::c_void)?;
+        let count = conf.ifbic_len as usize / mem::size_of::<ifbreq>();
+        if count < capacity {
+            return Ok(reqs
+                .iter()
+                .take(count)
+                .map(|r| name_from(&r.ifbr_ifsname))
+                .collect());
+        }
+        capacity *= 2;
+    }
 }
 
 extern "C" {
@@ -195,6 +225,51 @@ pub fn bridge_add_member(bridge: &str, member: &str) -> io::Result<()> {
     ioctl(SIOCSDRVSPEC, &mut drv as *mut _ as *mut libc::c_void)
 }
 
+/// Update IPv6 Neighbor Discovery flags on `name` (disabling DAD and/or RA
+/// acceptance, matching Linux `accept_dad=0` / `accept_ra=0`). Returns `Ok(())`
+/// when the kernel or jail lacks `AF_INET6`.
+pub fn configure_ipv6_nd(name: &str, disable_dad: bool, disable_ra: bool) -> io::Result<()> {
+    let mut req: in6_ndireq = unsafe { mem::zeroed() };
+    set_name(&mut req.ifname, name)?;
+    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::EAFNOSUPPORT) | Some(libc::EPROTONOSUPPORT)
+        ) {
+            return Ok(());
+        }
+        return Err(err);
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    if unsafe { libc::ioctl(fd.as_raw_fd(), SIOCGIFINFO_IN6, &mut req) } < 0 {
+        let err = io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::EAFNOSUPPORT) | Some(libc::EOPNOTSUPP) | Some(libc::ENXIO)
+        ) {
+            return Ok(());
+        }
+        return Err(err);
+    }
+    let mut flags = req.ndi.flags;
+    if disable_dad {
+        flags |= ND6_IFF_NO_DAD;
+    }
+    if disable_ra {
+        flags &= !ND6_IFF_ACCEPT_RTADV;
+    }
+    if flags == req.ndi.flags {
+        return Ok(());
+    }
+    req.ndi.flags = flags;
+    if unsafe { libc::ioctl(fd.as_raw_fd(), SIOCSIFINFO_FLAGS, &mut req) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// The name of the interface with `index` in the current vnet.
 pub fn interface_name(index: u32) -> io::Result<String> {
     let mut buf = [0 as libc::c_char; IFNAMSIZ];
@@ -257,13 +332,17 @@ mod tests {
         assert_eq!(SIOCSIFNAME, 0x8020_6928);
         assert_eq!(SIOCSIFDESCR, 0x8020_6929);
         assert_eq!(SIOCGIFDESCR, 0xc020_692a);
+        assert_eq!(SIOCSIFINFO_FLAGS, 0xc048_6957);
         assert_eq!(SIOCSIFVNET, 0xc020_695a);
+        assert_eq!(SIOCGIFINFO_IN6, 0xc048_696c);
         assert_eq!(SIOCSDRVSPEC, 0x8028_697b);
         assert_eq!(SIOCGDRVSPEC, 0xc028_697b);
         assert_eq!(SIOCIFCREATE2, 0xc020_697c);
         assert_eq!(SIOCIFDESTROY, 0x8020_6979);
         assert_eq!(mem::size_of::<ifbreq>(), 80);
         assert_eq!(mem::align_of::<ifbreq>(), 4);
+        assert_eq!(mem::size_of::<nd_ifinfo>(), 56);
+        assert_eq!(mem::size_of::<in6_ndireq>(), 72);
     }
 
     #[test]
