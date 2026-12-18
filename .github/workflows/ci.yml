@@ -49,7 +49,7 @@ jobs:
       run: |
         sudo apt-get install -qqy --no-install-recommends xorriso
         start_vm() {
-          limactl start --plain --yes --timeout=3m --name=freebsd --cpus=4 --memory=8 --disk=20 template:freebsd-15
+          limactl start --plain --yes --timeout=6m --name=freebsd --cpus=4 --memory=8 --disk=20 template:freebsd-15
         }
         if ! start_vm; then
           echo "::warning::First FreeBSD Lima boot timed out; dumping serial log and retrying once"
