@@ -5,6 +5,8 @@ use std::{
 };
 
 use crate::dns::aardvark::SafeString;
+#[cfg(not(target_os = "freebsd"))]
+use crate::firewall::state::remove_fw_config;
 use crate::network::core_utils::get_default_route_interface;
 #[cfg(target_os = "linux")]
 use crate::network::core_utils::is_using_systemd;
@@ -18,10 +20,7 @@ use crate::wrap;
 use crate::{
     dns::aardvark::AardvarkEntry,
     error::{ErrorWrap, NetavarkError, NetavarkErrorList, NetavarkResult},
-    firewall::{
-        state::{remove_fw_config, write_fw_config},
-        MAX_HASH_SIZE,
-    },
+    firewall::{state::write_fw_config, MAX_HASH_SIZE},
     network::{constants, types},
 };
 #[cfg(target_os = "linux")]
@@ -273,8 +272,8 @@ impl driver::NetworkDriver for Bridge<'_> {
                 // only tears down drivers 0..i-1. Clean up this driver's own
                 // interfaces and bridge state before returning the error.
                 let mut rollback_errs = NetavarkErrorList::new();
-                self.netns_teardown(netns_sock, &mut rollback_errs);
-                self.host_teardown(host_sock, &mut rollback_errs);
+                let deleted_veth = self.netns_teardown(netns_sock, &mut rollback_errs);
+                self.host_teardown(host_sock, !deleted_veth, &mut rollback_errs);
                 if !rollback_errs.is_empty() {
                     debug!("errors rolling back failed bridge setup: {rollback_errs:?}");
                 }
@@ -291,15 +290,16 @@ impl driver::NetworkDriver for Bridge<'_> {
 
         let mut error_list = NetavarkErrorList::new();
 
-        if let Some(netns_sock) = netns_sock {
-            self.netns_teardown(netns_sock, &mut error_list);
+        let need_orphan_sweep = if let Some(netns_sock) = netns_sock {
+            !self.netns_teardown(netns_sock, &mut error_list)
         } else {
             #[cfg(target_os = "freebsd")]
             if let Err(err) = crate::network::dhcp::dhcp_teardown_without_netns(&self.info) {
                 error_list.push(err);
             }
-        }
-        self.host_teardown(host_sock, &mut error_list);
+            true
+        };
+        self.host_teardown(host_sock, need_orphan_sweep, &mut error_list);
 
         if !error_list.is_empty() {
             return Err(NetavarkError::List(error_list));
@@ -523,7 +523,12 @@ fn get_interface_name(name: Option<String>) -> NetavarkResult<String> {
 
 impl<'a> Bridge<'a> {
     /// Remove container-side resources: DHCP lease, routes, and veth.
-    fn netns_teardown(&self, netns: &mut Socket<NetlinkRoute>, error_list: &mut NetavarkErrorList) {
+    /// Returns `true` if the container veth/epair interface was deleted cleanly.
+    fn netns_teardown(
+        &self,
+        netns: &mut Socket<NetlinkRoute>,
+        error_list: &mut NetavarkErrorList,
+    ) -> bool {
         if let Err(err) = dhcp_teardown(&self.info, netns) {
             error_list.push(err);
         }
@@ -539,19 +544,29 @@ impl<'a> Bridge<'a> {
             Err(err) => error_list.push(err),
         }
 
-        netns
+        match netns
             .del_link(LinkID::Name(
                 self.info.per_network_opts.interface_name.to_string(),
             ))
             .wrap(format!(
                 "failed to delete container veth {}",
                 self.info.per_network_opts.interface_name
-            ))
-            .unwrap_or_else(|err| error_list.push(err));
+            )) {
+            Ok(_) => true,
+            Err(err) => {
+                error_list.push(err);
+                false
+            }
+        }
     }
 
     /// Remove host resources: bridge, sysctl config, and firewall rules.
-    fn host_teardown(&self, host: &mut Socket<NetlinkRoute>, error_list: &mut NetavarkErrorList) {
+    fn host_teardown(
+        &self,
+        host: &mut Socket<NetlinkRoute>,
+        #[cfg_attr(target_os = "linux", allow(unused_variables))] need_orphan_sweep: bool,
+        error_list: &mut NetavarkErrorList,
+    ) {
         let mode = match parse_option(&self.info.network.options, OPTION_MODE)
             .and_then(|m: Option<String>| get_bridge_mode_from_string(m.as_deref()))
         {
@@ -572,14 +587,16 @@ impl<'a> Bridge<'a> {
         // 1. Check if the bridge is empty and should be removed.
         // We capture the bridge index so we can delete it LATER.
         let mut bridge_index = None;
-        let complete_teardown = match host
+        let mut complete_teardown = match host
             .get_link(LinkID::Name(bridge_name.clone()))
             .wrap("failed to get bridge interface")
         {
             Ok(br) => {
                 bridge_index = Some(br.header.index);
                 #[cfg(not(target_os = "linux"))]
-                self.destroy_orphaned_epairs(&bridge_name, error_list);
+                if need_orphan_sweep {
+                    self.destroy_orphaned_epairs(&bridge_name, error_list);
+                }
                 #[cfg(target_os = "linux")]
                 let empty = host
                     .dump_links(&mut vec![LinkAttribute::Controller(br.header.index)])
@@ -600,17 +617,35 @@ impl<'a> Bridge<'a> {
                 }
             }
             Err(err) => {
+                #[cfg(target_os = "freebsd")]
+                let missing_managed = matches!(mode, BridgeMode::Managed)
+                    && matches!(
+                        err.unwrap(),
+                        NetavarkError::Netlink(e)
+                            if matches!(-e.raw_code(), libc::ENODEV | libc::ENOENT)
+                    );
+                #[cfg(not(target_os = "freebsd"))]
+                let missing_managed = false;
                 error_list.push(err);
-                false
+                missing_managed
             }
         };
 
         // 2. Tear down firewall & sysctl FIRST (while routes still exist)
         if mode == BridgeMode::Managed {
-            match self.teardown_firewall(complete_teardown, bridge_name.clone()) {
-                Ok(_) => {}
-                Err(err) => {
-                    error_list.push(err);
+            if let Err(err) = self.teardown_firewall(&mut complete_teardown, bridge_name.clone()) {
+                error_list.push(err);
+            }
+
+            #[cfg(not(target_os = "linux"))]
+            if complete_teardown && bridge_index.is_some() {
+                // Re-verify no concurrent setup attached a member to the bridge
+                // after the initial check; fail safe (keep bridge) on ioctl error.
+                if crate::network::freebsd::bridge_members(&bridge_name)
+                    .map(|m| !m.is_empty())
+                    .unwrap_or(true)
+                {
+                    complete_teardown = false;
                 }
             }
 
@@ -770,24 +805,55 @@ impl<'a> Bridge<'a> {
                 &spf,
             )?;
         }
-        self.info.firewall.setup_port_forward(spf)
+        self.info.firewall.setup_port_forward(spf)?;
+        crate::firewall::pf::flush_stale_container_states(
+            self.info.firewall.driver_name(),
+            self.info.config_dir,
+            container_ip_v4,
+            container_ip_v6,
+        );
+        Ok(())
     }
 
     #[cfg(target_os = "freebsd")]
     fn teardown_unmanaged_dns_redirect(&self) -> NetavarkResult<()> {
+        use crate::firewall::state::PortConfigLookup;
+
+        let saved = if !self.info.rootless {
+            match crate::firewall::state::take_port_fw_config(
+                self.info.config_dir,
+                &self.info.network.id,
+                self.info.container_id,
+            )? {
+                PortConfigLookup::Found(cfg) => Some(*cfg),
+                // Corrupt file was unlinked; fall through to flush `00-<hash>-<id>`.
+                PortConfigLookup::Corrupt => None,
+                // No unmanaged DNS redirect was installed (e.g. dns_port == 53 or --disable-dns).
+                PortConfigLookup::Missing => return Ok(()),
+            }
+        } else if self.info.dns_port == 53 || !self.info.network.dns_enabled {
+            return Ok(());
+        } else {
+            None
+        };
+
         let id_network_hash =
             CoreUtils::create_network_hash(&self.info.network.name, MAX_HASH_SIZE);
-        let ipam_addrs;
-        let addrs: &[IpNet] = match &self.data {
-            Some(d) => &d.ipam.container_addresses,
-            None => {
-                ipam_addrs = get_ipam_addresses(self.info.per_network_opts, self.info.network)
-                    .map(|i| i.container_addresses)
-                    .unwrap_or_default();
-                &ipam_addrs
-            }
+        let (container_ip_v4, container_ip_v6) = if let Some(cfg) = &saved {
+            (cfg.container_ip_v4, cfg.container_ip_v6)
+        } else {
+            let ipam_addrs;
+            let addrs: &[IpNet] = match &self.data {
+                Some(d) => &d.ipam.container_addresses,
+                None => {
+                    ipam_addrs = get_ipam_addresses(self.info.per_network_opts, self.info.network)
+                        .map(|i| i.container_addresses)
+                        .unwrap_or_default();
+                    &ipam_addrs
+                }
+            };
+            Self::first_container_ips(addrs)
         };
-        let (container_ip_v4, container_ip_v6) = Self::first_container_ips(addrs);
         let empty = Vec::new();
         let spf = PortForwardConfig {
             container_id: self.info.container_id.clone(),
@@ -804,14 +870,6 @@ impl<'a> Bridge<'a> {
             internal: true,
             snat_all: false,
         };
-        if !self.info.rootless {
-            remove_fw_config(
-                self.info.config_dir,
-                &self.info.network.id,
-                self.info.container_id,
-                false,
-            )?;
-        }
         self.info
             .firewall
             .teardown_port_forward(TeardownPortForward {
@@ -822,13 +880,6 @@ impl<'a> Bridge<'a> {
 
     #[cfg(not(target_os = "linux"))]
     fn destroy_orphaned_epairs(&self, bridge_name: &str, error_list: &mut NetavarkErrorList) {
-        if self.info.container_id.is_empty() {
-            return;
-        }
-        let target_descr = epair_description(
-            self.info.container_id,
-            &self.info.per_network_opts.interface_name,
-        );
         let host_ifname = match parse_option::<String>(
             &self.info.per_network_opts.options,
             OPTION_HOST_INTERFACE_NAME,
@@ -839,6 +890,15 @@ impl<'a> Bridge<'a> {
                 None
             }
         };
+        if self.info.container_id.is_empty() && host_ifname.is_none() {
+            return;
+        }
+        let target_descr = (!self.info.container_id.is_empty()).then(|| {
+            epair_description(
+                self.info.container_id,
+                &self.info.per_network_opts.interface_name,
+            )
+        });
         let members = match crate::network::freebsd::bridge_members(bridge_name) {
             Ok(members) => members,
             Err(err) => {
@@ -850,9 +910,11 @@ impl<'a> Bridge<'a> {
             }
         };
         for member in members {
-            let descr_match = crate::network::freebsd::interface_description(&member)
-                .map(|descr| descr == target_descr)
-                .unwrap_or(false);
+            let descr_match = target_descr.as_deref().is_some_and(|want| {
+                crate::network::freebsd::interface_description(&member)
+                    .map(|descr| descr == want)
+                    .unwrap_or(false)
+            });
             let name_match = host_ifname.as_deref() == Some(member.as_str());
             if !descr_match && !name_match {
                 continue;
@@ -873,9 +935,20 @@ impl<'a> Bridge<'a> {
     }
 
     fn setup_firewall(&self, data: &InternalData) -> NetavarkResult<()> {
+        #[cfg(target_os = "freebsd")]
+        let empty_nameservers = Vec::new();
+        #[cfg(target_os = "freebsd")]
+        let fw_nameservers = if self.info.network.dns_enabled {
+            &data.ipam.nameservers
+        } else {
+            &empty_nameservers
+        };
+        #[cfg(not(target_os = "freebsd"))]
+        let fw_nameservers = &data.ipam.nameservers;
+
         let (sn, spf) = self.get_firewall_conf(
             &data.ipam.container_addresses,
-            &data.ipam.nameservers,
+            fw_nameservers,
             data.isolate,
             data.bridge_interface_name.clone(),
             data.outbound_addr4,
@@ -928,7 +1001,7 @@ impl<'a> Bridge<'a> {
 
     fn teardown_firewall(
         &self,
-        complete_teardown: bool,
+        complete_teardown: &mut bool,
         bridge_name: String,
     ) -> NetavarkResult<()> {
         // we have to allocate the vecoros here in the top level to avoid
@@ -985,9 +1058,20 @@ impl<'a> Bridge<'a> {
                 }
             };
 
+        #[cfg(target_os = "freebsd")]
+        let empty_nameservers = Vec::new();
+        #[cfg(target_os = "freebsd")]
+        let fw_nameservers = if self.info.network.dns_enabled {
+            nameservers_ref
+        } else {
+            &empty_nameservers
+        };
+        #[cfg(not(target_os = "freebsd"))]
+        let fw_nameservers = nameservers_ref;
+
         let (sn, spf) = self.get_firewall_conf(
             container_addresses_ref,
-            nameservers_ref,
+            fw_nameservers,
             isolate,
             bridge_name,
             outbound_addr4,
@@ -995,29 +1079,53 @@ impl<'a> Bridge<'a> {
             false,
         )?;
 
-        let tn = TearDownNetwork {
-            config: sn,
-            complete_teardown,
+        let effective_complete = if !self.info.rootless {
+            // IMPORTANT: This must happen before we actually teardown rules.
+            #[cfg(target_os = "freebsd")]
+            {
+                let idle = crate::firewall::state::remove_fw_config_if_idle(
+                    self.info.config_dir,
+                    &self.info.network.id,
+                    self.info.container_id,
+                    *complete_teardown,
+                )?;
+                *complete_teardown = idle;
+                idle
+            }
+            #[cfg(not(target_os = "freebsd"))]
+            {
+                remove_fw_config(
+                    self.info.config_dir,
+                    &self.info.network.id,
+                    self.info.container_id,
+                    *complete_teardown,
+                )?;
+                *complete_teardown
+            }
+        } else {
+            *complete_teardown
         };
 
-        if !self.info.rootless {
-            // IMPORTANT: This must happen before we actually teardown rules.
-            remove_fw_config(
-                self.info.config_dir,
-                &self.info.network.id,
-                self.info.container_id,
-                complete_teardown,
-            )?;
-        }
+        let tn = TearDownNetwork {
+            config: sn,
+            complete_teardown: effective_complete,
+        };
 
-        if complete_teardown {
+        #[cfg(not(target_os = "freebsd"))]
+        if effective_complete {
             // FIXME store error and continue
             self.info.firewall.teardown_network(tn)?;
         }
+        #[cfg(target_os = "freebsd")]
+        let net_err = if effective_complete {
+            self.info.firewall.teardown_network(tn).err()
+        } else {
+            None
+        };
 
         let tpf = TeardownPortForward {
             config: spf,
-            complete_teardown,
+            complete_teardown: effective_complete,
         };
 
         #[cfg(target_os = "linux")]
@@ -1027,7 +1135,23 @@ impl<'a> Bridge<'a> {
         #[cfg(target_os = "linux")]
         let container_ip_v6 = tpf.config.container_ip_v6;
 
+        #[cfg(not(target_os = "freebsd"))]
         self.info.firewall.teardown_port_forward(tpf)?;
+        #[cfg(target_os = "freebsd")]
+        {
+            let pf_res = self.info.firewall.teardown_port_forward(tpf);
+            match (net_err, pf_res) {
+                (Some(e1), Err(e2)) => {
+                    let mut list = NetavarkErrorList::new();
+                    list.push(e1);
+                    list.push(e2);
+                    return Err(NetavarkError::List(list));
+                }
+                (Some(e1), Ok(())) => return Err(e1),
+                (None, Err(e2)) => return Err(e2),
+                (None, Ok(())) => {}
+            }
+        }
 
         #[cfg(target_os = "linux")]
         if let Some(port_mappings) = port_mappings {
@@ -1704,15 +1828,28 @@ fn validate_bridge_link(
 
     if header_index != 0 {
         #[cfg(target_os = "freebsd")]
-        if vlan
-            && !wrap!(
-                crate::network::freebsd::bridge_has_vlanfilter(br_name),
-                format!("check vlanfilter on bridge {br_name}")
-            )?
         {
-            return Err(NetavarkError::msg(format!(
-                "bridge {br_name} does not have vlanfilter enabled (run: ifconfig {br_name} vlanfilter)"
-            )));
+            if vlan {
+                let has_vf = wrap!(
+                    crate::network::freebsd::bridge_has_vlanfilter(br_name),
+                    format!("check vlanfilter on bridge {br_name}")
+                )?;
+                if !has_vf {
+                    return Err(NetavarkError::msg(format!(
+                        "bridge {br_name} does not have vlanfilter enabled (run: ifconfig {br_name} vlanfilter)"
+                    )));
+                }
+            } else {
+                let needs_vlan = wrap!(
+                    crate::network::freebsd::bridge_requires_explicit_vlan(br_name),
+                    format!("check vlanfilter on bridge {br_name}")
+                )?;
+                if needs_vlan {
+                    return Err(NetavarkError::msg(format!(
+                        "bridge {br_name} has vlanfilter enabled; specify a PVID with -o vlan=<1-4094>"
+                    )));
+                }
+            }
         }
         return Ok((header_index, mtu));
     }

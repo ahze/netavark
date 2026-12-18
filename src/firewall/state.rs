@@ -105,6 +105,12 @@ fn get_file_paths(
         )?;
     }
     if !network_id.is_empty() && !container_id.is_empty() {
+        #[cfg(target_os = "freebsd")]
+        for (label, id) in [("network_id", network_id), ("container_id", container_id)] {
+            if id.contains('/') || id.contains('\0') || id == "." || id == ".." {
+                return Err(NetavarkError::msg(format!("invalid {label}: {id:?}")));
+            }
+        }
         net_conf_file.push(network_id);
         port_conf_file.push(network_id.to_string() + "_" + container_id);
     }
@@ -136,39 +142,49 @@ pub fn write_fw_config(
     port_conf: &PortForwardConfig,
 ) -> NetavarkResult<()> {
     let paths = get_file_paths(config_dir, network_id, container_id, true)?;
-    fs_err!(
-        File::create,
-        &paths.fw_driver_file,
-        "create firewall-driver file"
-    )?
-    .write_all(fw_driver.as_bytes())
-    .map_err(|err| NetavarkError::wrap("failed to write firewall-driver file", err.into()))?;
+    #[cfg(target_os = "freebsd")]
+    {
+        write_driver_file_atomic(&paths.fw_driver_file, fw_driver)?;
+        write_json_atomic(&paths.net_conf_file, &net_conf, "network config")?;
+        write_json_atomic(&paths.port_conf_file, &port_conf, "port config")?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        fs_err!(
+            File::create,
+            &paths.fw_driver_file,
+            "create firewall-driver file"
+        )?
+        .write_all(fw_driver.as_bytes())
+        .map_err(|err| NetavarkError::wrap("failed to write firewall-driver file", err.into()))?;
 
-    if !paths.net_conf_file.exists() {
-        let json = serde_json::to_vec(&net_conf)?;
-        let tmp = paths
-            .net_conf_file
-            .with_file_name(format!(".{network_id}.tmp"));
-        fs_err!(File::create, &tmp, "create network config")?
-            .write_all(&json)
-            .map_err(|err| {
+        if !paths.net_conf_file.exists() {
+            let json = serde_json::to_vec(&net_conf)?;
+            let tmp = paths
+                .net_conf_file
+                .with_file_name(format!(".{network_id}.tmp"));
+            fs_err!(File::create, &tmp, "create network config")?
+                .write_all(&json)
+                .map_err(|err| {
+                    NetavarkError::wrap(
+                        format!("write network config {:?}", tmp.display()),
+                        err.into(),
+                    )
+                })?;
+            fs::rename(&tmp, &paths.net_conf_file).map_err(|err| {
                 NetavarkError::wrap(
-                    format!("write network config {:?}", tmp.display()),
+                    format!("rename network config {:?}", paths.net_conf_file.display()),
                     err.into(),
                 )
             })?;
-        fs::rename(&tmp, &paths.net_conf_file).map_err(|err| {
-            NetavarkError::wrap(
-                format!("rename network config {:?}", paths.net_conf_file.display()),
-                err.into(),
-            )
-        })?;
+        }
+
+        let ports_file = fs_err!(File::create, &paths.port_conf_file, "create port config")?;
+        serde_json::to_writer(ports_file, &port_conf)?;
+
+        Ok(())
     }
-
-    let ports_file = fs_err!(File::create, &paths.port_conf_file, "create port config")?;
-    serde_json::to_writer(ports_file, &port_conf)?;
-
-    Ok(())
 }
 
 /// Store only a per-container port/DNS redirect config without registering a
@@ -182,14 +198,25 @@ pub fn write_port_fw_config(
     port_conf: &PortForwardConfig,
 ) -> NetavarkResult<()> {
     let paths = get_file_paths(config_dir, network_id, container_id, true)?;
-    fs_err!(
-        File::create,
-        &paths.fw_driver_file,
-        "create firewall-driver file"
-    )?
-    .write_all(fw_driver.as_bytes())
-    .map_err(|err| NetavarkError::wrap("failed to write firewall-driver file", err.into()))?;
+    write_driver_file_atomic(&paths.fw_driver_file, fw_driver)?;
     write_json_atomic(&paths.port_conf_file, &port_conf, "port config")
+}
+
+#[cfg(target_os = "freebsd")]
+fn write_driver_file_atomic(dest: &Path, fw_driver: &str) -> NetavarkResult<()> {
+    if fs::read_to_string(dest)
+        .map(|existing| existing == fw_driver)
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let tmp = dest.with_file_name(format!(".{FIREWALL_DRIVER_FILE}.tmp"));
+    let mut f = fs_err!(File::create, &tmp, "create firewall-driver file")?;
+    f.write_all(fw_driver.as_bytes())
+        .map_err(|err| NetavarkError::wrap("failed to write firewall-driver file", err.into()))?;
+    let _ = f.sync_all();
+    fs::rename(&tmp, dest)
+        .map_err(|err| NetavarkError::wrap("failed to rename firewall-driver file", err.into()))
 }
 
 #[cfg(target_os = "freebsd")]
@@ -200,14 +227,137 @@ fn write_json_atomic<T: serde::Serialize>(dest: &Path, val: &T, label: &str) -> 
         .and_then(|n| n.to_str())
         .unwrap_or("config");
     let tmp = dest.with_file_name(format!(".{fname}.tmp"));
-    fs_err!(File::create, &tmp, &format!("create {label}"))?
-        .write_all(&json)
-        .map_err(|err| {
-            NetavarkError::wrap(format!("write {label} {:?}", tmp.display()), err.into())
-        })?;
+    let mut f = fs_err!(File::create, &tmp, &format!("create {label}"))?;
+    f.write_all(&json).map_err(|err| {
+        NetavarkError::wrap(format!("write {label} {:?}", tmp.display()), err.into())
+    })?;
+    let _ = f.sync_all();
     fs::rename(&tmp, dest).map_err(|err| {
         NetavarkError::wrap(format!("rename {label} {:?}", dest.display()), err.into())
     })
+}
+
+#[cfg(target_os = "freebsd")]
+fn has_remaining_port_configs(ports_dir: &Path, network_id: &str) -> bool {
+    let Ok(entries) = fs::read_dir(ports_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if name
+            .strip_prefix(network_id)
+            .and_then(|s| s.strip_prefix('_'))
+            .is_none()
+        {
+            continue;
+        }
+        // Confirm `conf.network_id == network_id` so a network named `"net_2"`
+        // (`ports/net_2_<cid>`) does not look like a container on `"net"`.
+        match fs::read_to_string(&path) {
+            Ok(content) => match serde_json::from_str::<PortForwardConfigOwned>(&content) {
+                Ok(conf) if conf.network_id == network_id => return true,
+                Ok(_) => continue,
+                Err(err) => {
+                    log::warn!(
+                        "ignoring corrupt firewall port config {:?}: {err}",
+                        path.display()
+                    );
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            // Fail safe: keep the network state if an entry could not be read.
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+/// Remove a container's port config and, only if `complete_teardown` was
+/// requested AND no concurrent container still has a port config for
+/// `network_id` under `firewall-reload.lock`, remove the network config.
+/// Returns whether the network itself is now idle and safe to tear down.
+#[cfg(target_os = "freebsd")]
+pub fn remove_fw_config_if_idle(
+    config_dir: &Path,
+    network_id: &str,
+    container_id: &str,
+    complete_teardown: bool,
+) -> NetavarkResult<bool> {
+    let paths = get_file_paths(config_dir, network_id, container_id, false)?;
+    fs_err!(
+        remove_file_ignore_enoent,
+        &paths.port_conf_file,
+        "remove port config"
+    )?;
+    let ports_dir = paths
+        .port_conf_file
+        .parent()
+        .unwrap_or_else(|| Path::new(""));
+    let effective_complete =
+        complete_teardown && !has_remaining_port_configs(ports_dir, network_id);
+    if effective_complete {
+        fs_err!(
+            remove_file_ignore_enoent,
+            &paths.net_conf_file,
+            "remove network config"
+        )?;
+    }
+    Ok(effective_complete)
+}
+
+/// Outcome of reading and removing a stored port/DNS redirect config.
+#[cfg(target_os = "freebsd")]
+#[derive(Debug, PartialEq)]
+pub enum PortConfigLookup {
+    /// No stored port config file existed (`ENOENT`).
+    Missing,
+    /// Stored port config was parsed and removed.
+    Found(Box<PortForwardConfigOwned>),
+    /// A file existed and was removed, but its JSON was corrupt/truncated so
+    /// callers should still perform conservative anchor cleanup.
+    Corrupt,
+}
+
+/// Read and remove a single container's stored port/DNS redirect config if it
+/// exists (used by FreeBSD unmanaged DNS redirect teardown).
+#[cfg(target_os = "freebsd")]
+pub fn take_port_fw_config(
+    config_dir: &Path,
+    network_id: &str,
+    container_id: &str,
+) -> NetavarkResult<PortConfigLookup> {
+    let paths = get_file_paths(config_dir, network_id, container_id, false)?;
+    let parsed = match fs::read_to_string(&paths.port_conf_file) {
+        Ok(content) => match serde_json::from_str::<PortForwardConfigOwned>(&content) {
+            Ok(cfg) => PortConfigLookup::Found(Box::new(cfg)),
+            Err(err) => {
+                log::warn!(
+                    "removing corrupt firewall port config {:?}: {err}",
+                    paths.port_conf_file.display()
+                );
+                PortConfigLookup::Corrupt
+            }
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(PortConfigLookup::Missing),
+        Err(e) => {
+            return Err(NetavarkError::wrap(
+                format!("read port config {:?}", paths.port_conf_file.display()),
+                e.into(),
+            ));
+        }
+    };
+    fs_err!(
+        remove_file_ignore_enoent,
+        &paths.port_conf_file,
+        "remove port config"
+    )?;
+    Ok(parsed)
 }
 
 /// Remove firewall config files.
@@ -328,6 +478,18 @@ fn read_dir_conf<T: DeserializeOwned>(dir: PathBuf) -> NetavarkResult<Vec<T>> {
         // into one string. However the files we act on are small enough that it
         // should't matter to have the content into memory at once and based on
         // https://github.com/serde-rs/json/issues/160 this here is much faster.
+        #[cfg(target_os = "freebsd")]
+        let conf: T = match serde_json::from_str(&content) {
+            Ok(c) => c,
+            Err(err) => {
+                log::warn!(
+                    "ignoring corrupt firewall config {:?}: {err}",
+                    path.display()
+                );
+                continue;
+            }
+        };
+        #[cfg(not(target_os = "freebsd"))]
         let conf: T = serde_json::from_str(&content)?;
         confs.push(conf);
     }
@@ -362,8 +524,9 @@ pub fn enable_container_port_snat(
             continue;
         }
         if name
-            .split_once('_')
-            .is_none_or(|(_, cid)| cid != container_id)
+            .strip_suffix(container_id)
+            .and_then(|p| p.strip_suffix('_'))
+            .is_none()
         {
             continue;
         }
@@ -371,8 +534,17 @@ pub fn enable_container_port_snat(
             ignore_enoent!(fs::read_to_string(&path), continue),
             format!("read config {:?}", path.display())
         )?;
-        let mut conf: PortForwardConfigOwned = serde_json::from_str(&content)?;
-        if conf.snat_all {
+        let mut conf: PortForwardConfigOwned = match serde_json::from_str(&content) {
+            Ok(c) => c,
+            Err(err) => {
+                log::warn!(
+                    "ignoring corrupt firewall port config {:?}: {err}",
+                    path.display()
+                );
+                continue;
+            }
+        };
+        if conf.container_id != container_id || conf.snat_all {
             continue;
         }
         conf.snat_all = true;
@@ -550,5 +722,135 @@ mod tests {
             let _ = second.unlock();
         }
         assert_eq!(res.net_confs, vec![net_conf]);
+    }
+
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn test_freebsd_idle_race_and_corrupt_json_resilience() {
+        let tmpdir = Builder::new().prefix("netavark-race").tempdir().unwrap();
+        let config_dir = tmpdir.path();
+
+        let net_conf = SetupNetwork {
+            subnets: Some(vec!["10.10.0.0/24".parse().unwrap()]),
+            network_id: "netA".to_string(),
+            bridge_name: "podman1".to_string(),
+            network_hash_name: "hashA".to_string(),
+            isolation: IsolateOption::Strict,
+            dns_port: 5353,
+            internal: false,
+            dns_enabled: true,
+            outbound_addr4: None,
+            outbound_addr6: None,
+        };
+        let empty_dns = Vec::new();
+        let mk_port = |cid: &str, ip: [u8; 4]| PortForwardConfig {
+            container_id: cid.to_string(),
+            network_id: "netA".to_string(),
+            port_mappings: &None,
+            network_name: "netA_name".to_string(),
+            network_hash_name: "hashA".to_string(),
+            container_ip_v4: Some(IpAddr::V4(Ipv4Addr::from(ip))),
+            subnet_v4: Some("10.10.0.0/24".parse().unwrap()),
+            container_ip_v6: None,
+            subnet_v6: None,
+            dns_port: 5353,
+            dns_server_ips: &empty_dns,
+            internal: false,
+            snat_all: false,
+        };
+
+        // Path traversal IDs must be rejected upfront.
+        assert!(write_fw_config(
+            config_dir,
+            "../evil",
+            "cid1",
+            "pf",
+            &net_conf,
+            &mk_port("cid1", [10, 10, 0, 2]),
+        )
+        .is_err());
+
+        // Simulate Container 1 tearing down (believing complete_teardown=true)
+        // AFTER Container 2 concurrently wrote its config for `netA`.
+        write_fw_config(
+            config_dir,
+            "netA",
+            "cid1",
+            "pf",
+            &net_conf,
+            &mk_port("cid1", [10, 10, 0, 2]),
+        )
+        .unwrap();
+        write_fw_config(
+            config_dir,
+            "netA",
+            "cid2",
+            "pf",
+            &net_conf,
+            &mk_port("cid2", [10, 10, 0, 3]),
+        )
+        .unwrap();
+
+        let idle1 = remove_fw_config_if_idle(config_dir, "netA", "cid1", true).unwrap();
+        assert!(!idle1, "network must not tear down while cid2 remains");
+        assert!(
+            config_dir.join("firewall/networks/netA").exists(),
+            "netA state file must remain while cid2 is active"
+        );
+
+        // A truncated 0-byte file from a simulated hard crash must not wedge scans.
+        fs::write(config_dir.join("firewall/networks/corrupt0"), b"").unwrap();
+        fs::write(
+            config_dir.join("firewall/ports/netX_corrupt"),
+            b"{truncated",
+        )
+        .unwrap();
+        assert_eq!(
+            read_network_configs(config_dir).unwrap().as_slice(),
+            std::slice::from_ref(&net_conf)
+        );
+        let loaded = read_fw_config(config_dir).unwrap().unwrap();
+        assert_eq!(loaded.net_confs, vec![net_conf]);
+        assert_eq!(loaded.port_confs.len(), 1);
+        assert_eq!(loaded.port_confs[0].container_id, "cid2");
+        drop(loaded);
+
+        let idle2 = remove_fw_config_if_idle(config_dir, "netA", "cid2", true).unwrap();
+        assert!(idle2, "network must tear down once last container exits");
+        assert!(!config_dir.join("firewall/networks/netA").exists());
+
+        // Unmanaged port config round-trip via take_port_fw_config (including corrupt JSON).
+        assert_eq!(
+            take_port_fw_config(config_dir, "unmg_net", "cid3").unwrap(),
+            PortConfigLookup::Missing
+        );
+        write_port_fw_config(
+            config_dir,
+            "unmg_net",
+            "cid3",
+            "pf",
+            &mk_port("cid3", [192, 168, 86, 225]),
+        )
+        .unwrap();
+        match take_port_fw_config(config_dir, "unmg_net", "cid3").unwrap() {
+            PortConfigLookup::Found(taken) => assert_eq!(
+                taken.container_ip_v4,
+                Some(IpAddr::V4(Ipv4Addr::new(192, 168, 86, 225)))
+            ),
+            other => panic!("expected Found, got {other:?}"),
+        }
+        assert_eq!(
+            take_port_fw_config(config_dir, "unmg_net", "cid3").unwrap(),
+            PortConfigLookup::Missing
+        );
+        fs::write(
+            config_dir.join("firewall/ports/unmg_net_cid3"),
+            b"{bad_json",
+        )
+        .unwrap();
+        assert_eq!(
+            take_port_fw_config(config_dir, "unmg_net", "cid3").unwrap(),
+            PortConfigLookup::Corrupt
+        );
     }
 }

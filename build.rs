@@ -70,19 +70,20 @@ fn main() {
     // Handle default firewall driver.
     // Allowed values "nftables", "pf" and "none". nftables only exists on
     // Linux and pf is FreeBSD's; any other target defaults to "none".
-    let fw_default = match env::var("CARGO_CFG_TARGET_OS").as_deref() {
-        Ok("linux") => "nftables",
-        Ok("freebsd") => "pf",
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let fw_default = match target_os.as_str() {
+        "linux" => "nftables",
+        "freebsd" => "pf",
         _ => "none",
     };
     let fwdriver = match env::var("NETAVARK_DEFAULT_FW")
-        .unwrap_or(fw_default.to_string())
+        .unwrap_or_else(|_| fw_default.to_string())
         .as_str()
     {
-        "nftables" => "nftables",
-        "pf" => "pf",
+        "nftables" if target_os == "linux" => "nftables",
+        "pf" if target_os == "freebsd" => "pf",
         "none" => "none",
-        inv => panic!("Invalid default firewall driver {inv}"),
+        inv => panic!("Invalid default firewall driver {inv} for target_os={target_os}"),
     };
     println!("cargo:rustc-check-cfg=cfg(default_fw, values(\"nftables\", \"pf\", \"none\"))");
     println!("cargo:rustc-cfg=default_fw=\"{fwdriver}\"");

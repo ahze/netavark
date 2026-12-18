@@ -50,6 +50,8 @@ const ANCHOR_PREFIX: &str = "netavark/";
 const DNS_ANCHOR_PREFIX: &str = "netavark/00-";
 /// Anchor-local table listing the peer subnets that this network may not reach.
 const ISOLATED_TABLE: &str = "isolated";
+/// Anchor-local table listing on-link prefixes allowed on `--internal` bridges.
+const ONLINK_TABLE: &str = "onlink";
 /// Tag applied to port-forwarded connections so replies pass `<isolated>`.
 const RDR_TAG: &str = "netavark-rdr";
 
@@ -234,10 +236,6 @@ impl Family {
         }
     }
 
-    fn from_net(net: IpNet) -> Self {
-        Self::from_ip(net.addr())
-    }
-
     fn apply(self, b: RuleBuilder) -> RuleBuilder {
         match self {
             Self::Inet => b.ipv4(),
@@ -280,7 +278,7 @@ enum Endpoint {
     Addr(IpAddr),
     Subnet { net: IpNet, negated: bool },
     DynIface(String),
-    Table(String),
+    Table { name: String, negated: bool },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -344,7 +342,7 @@ struct FilterRule {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct AnchorSpec {
-    isolated_table: Option<Vec<IpNet>>,
+    table: Option<(&'static str, Vec<IpNet>)>,
     nat_rules: Vec<NatRule>,
     rdr_rules: Vec<RdrRule>,
     filter_rules: Vec<FilterRule>,
@@ -352,7 +350,7 @@ struct AnchorSpec {
 
 impl AnchorSpec {
     fn is_empty(&self) -> bool {
-        self.isolated_table.is_none()
+        self.table.is_none()
             && self.nat_rules.is_empty()
             && self.rdr_rules.is_empty()
             && self.filter_rules.is_empty()
@@ -407,9 +405,36 @@ fn isolated_peers(network_setup: &SetupNetwork, all_networks: &[SetupNetwork]) -
     peers
 }
 
-/// The rules of a network: optional anchor-local `<isolated>` table,
-/// outbound NAT on the family's default-route egress interface (unless
-/// internal or offline), and isolation filter rules on the bridge.
+/// Prefixes allowed on an `--internal` bridge: the network's own subnets plus
+/// IPv6 link-local, solicited-node multicast, and DAD unspecified addresses
+/// when IPv6 is configured on the network.
+fn internal_onlink_prefixes(network_setup: &SetupNetwork) -> Vec<IpNet> {
+    let mut addrs: Vec<IpNet> = network_setup.subnets.iter().flatten().copied().collect();
+    if addrs.iter().any(|n| matches!(n, IpNet::V6(_))) {
+        addrs.push(IpNet::V6(
+            Ipv6Net::new(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10).expect("valid fe80::/10"),
+        ));
+        addrs.push(IpNet::V6(
+            Ipv6Net::new(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0), 16).expect("valid ff02::/16"),
+        ));
+        addrs.push(IpNet::V6(
+            Ipv6Net::new(Ipv6Addr::UNSPECIFIED, 128).expect("valid ::/128"),
+        ));
+    }
+    addrs.sort();
+    addrs.dedup();
+    addrs
+}
+
+/// The rules of a network: optional anchor-local `<isolated>` or `<onlink>`
+/// table, outbound NAT on the family's default-route egress interface (unless
+/// internal or offline), and bidirectional isolation filter rules on the bridge.
+///
+/// Netavark intentionally emits no general `pass` rules for ordinary container
+/// traffic (`pass out quick ... tagged netavark-rdr` only admits host-redirected
+/// published ports before `block out quick`), so later `block` rules in the
+/// host's `/etc/pf.conf` are never bypassed and floating states created on
+/// non-isolated interfaces cannot enter `--internal` or isolated bridges.
 fn network_spec(
     network_setup: &SetupNetwork,
     all_networks: &[SetupNetwork],
@@ -421,19 +446,42 @@ fn network_spec(
         return spec;
     }
     let bridge = &network_setup.bridge_name;
-    if !network_setup.internal && isolated(network_setup) {
-        spec.isolated_table = Some(isolated_peers(network_setup, all_networks));
-    }
     let v6_multicast = IpNet::V6(
         Ipv6Net::new(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8).expect("valid ff00::/8"),
     );
-    let v6_link_multicast = IpNet::V6(
-        Ipv6Net::new(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0), 16).expect("valid ff02::/16"),
-    );
-    for &subnet in network_setup.subnets.iter().flatten() {
-        if network_setup.internal {
-            continue;
+
+    if network_setup.internal {
+        spec.table = Some((ONLINK_TABLE, internal_onlink_prefixes(network_setup)));
+        let not_onlink = Endpoint::Table {
+            name: ONLINK_TABLE.to_string(),
+            negated: true,
+        };
+        for family in [Family::Inet, Family::Inet6] {
+            for direction in [Direction::In, Direction::Out] {
+                spec.filter_rules.push(FilterRule {
+                    action: FilterAction::Block,
+                    direction,
+                    ifname: bridge.clone(),
+                    family,
+                    src: not_onlink.clone(),
+                    dst: Endpoint::Any,
+                    tagged: None,
+                });
+                spec.filter_rules.push(FilterRule {
+                    action: FilterAction::Block,
+                    direction,
+                    ifname: bridge.clone(),
+                    family,
+                    src: Endpoint::Any,
+                    dst: not_onlink.clone(),
+                    tagged: None,
+                });
+            }
         }
+        return spec;
+    }
+
+    for &subnet in network_setup.subnets.iter().flatten() {
         match subnet {
             IpNet::V4(_) => {
                 let Some(egress) = egress_v4.filter(|s| !s.is_empty()) else {
@@ -482,88 +530,48 @@ fn network_spec(
             }
         }
     }
-    for &subnet in network_setup.subnets.iter().flatten() {
-        let family = Family::from_net(subnet);
-        let src = Endpoint::Subnet {
-            net: subnet,
+
+    if isolated(network_setup) {
+        spec.table = Some((ISOLATED_TABLE, isolated_peers(network_setup, all_networks)));
+        let isolated_tbl = Endpoint::Table {
+            name: ISOLATED_TABLE.to_string(),
             negated: false,
         };
-        if network_setup.internal {
+        for family in [Family::Inet, Family::Inet6] {
+            // `netavark/<hash>` sorts before `netavark/<hash>-<id>` in `pf`, so
+            // redirected published-port packets (`tag netavark-rdr`) must pass
+            // outbound here before `block out quick ... from <isolated>`. Emitting
+            // both families also prevents an IPv4-only isolated bridge (which
+            // still gets an `fe80::` link-local address on FreeBSD) from routing
+            // IPv6 into `<isolated>` peer subnets when global IPv6 forwarding is on.
             spec.filter_rules.push(FilterRule {
                 action: FilterAction::Pass,
-                direction: Direction::In,
+                direction: Direction::Out,
                 ifname: bridge.clone(),
                 family,
-                src: src.clone(),
-                dst: src.clone(),
-                tagged: None,
+                src: Endpoint::Any,
+                dst: Endpoint::Any,
+                tagged: Some(RDR_TAG.to_string()),
             });
-            spec.filter_rules.push(FilterRule {
-                action: FilterAction::Pass,
-                direction: Direction::In,
-                ifname: bridge.clone(),
-                family,
-                src: src.clone(),
-                dst: Endpoint::DynIface(bridge.clone()),
-                tagged: None,
-            });
-            if family == Family::Inet6 {
-                // Allow on-link Neighbor Discovery / solicited-node multicast
-                // (ff02::/16) so containers can resolve the bridge gateway MAC.
-                spec.filter_rules.push(FilterRule {
-                    action: FilterAction::Pass,
-                    direction: Direction::In,
-                    ifname: bridge.clone(),
-                    family,
-                    src: src.clone(),
-                    dst: Endpoint::Subnet {
-                        net: v6_link_multicast,
-                        negated: false,
-                    },
-                    tagged: None,
-                });
-            }
             spec.filter_rules.push(FilterRule {
                 action: FilterAction::Block,
                 direction: Direction::In,
                 ifname: bridge.clone(),
                 family,
-                src,
+                src: Endpoint::Any,
+                dst: isolated_tbl.clone(),
+                tagged: None,
+            });
+            spec.filter_rules.push(FilterRule {
+                action: FilterAction::Block,
+                direction: Direction::Out,
+                ifname: bridge.clone(),
+                family,
+                src: isolated_tbl.clone(),
                 dst: Endpoint::Any,
                 tagged: None,
             });
-            continue;
         }
-        if !isolated(network_setup) {
-            continue;
-        }
-        spec.filter_rules.push(FilterRule {
-            action: FilterAction::Pass,
-            direction: Direction::In,
-            ifname: bridge.clone(),
-            family,
-            src: src.clone(),
-            dst: src.clone(),
-            tagged: None,
-        });
-        spec.filter_rules.push(FilterRule {
-            action: FilterAction::Pass,
-            direction: Direction::In,
-            ifname: bridge.clone(),
-            family,
-            src: src.clone(),
-            dst: Endpoint::DynIface("self".to_string()),
-            tagged: None,
-        });
-        spec.filter_rules.push(FilterRule {
-            action: FilterAction::Block,
-            direction: Direction::In,
-            ifname: bridge.clone(),
-            family,
-            src,
-            dst: Endpoint::Table(ISOLATED_TABLE.to_string()),
-            tagged: None,
-        });
     }
     spec
 }
@@ -927,10 +935,12 @@ fn apply_src(b: RuleBuilder, anchor: &str, endpoint: &Endpoint) -> NetavarkResul
             b.source_dynamic_interface(&c)
                 .map_err(|e| pf_err("source_dynamic_interface", anchor, e))
         }
-        Endpoint::Table(name) => {
+        Endpoint::Table { name, negated } => {
             let c = cstr(name, "table")?;
-            b.source_table(&c)
-                .map_err(|e| pf_err("source_table", anchor, e))
+            let b = b
+                .source_table(&c)
+                .map_err(|e| pf_err("source_table", anchor, e))?;
+            Ok(if *negated { b.source_negated() } else { b })
         }
     }
 }
@@ -976,10 +986,16 @@ fn apply_dst(
             b.destination_dynamic_interface(&c)
                 .map_err(|e| pf_err("destination_dynamic_interface", anchor, e))?
         }
-        Endpoint::Table(name) => {
+        Endpoint::Table { name, negated } => {
             let c = cstr(name, "table")?;
-            b.destination_table(&c)
-                .map_err(|e| pf_err("destination_table", anchor, e))?
+            let b = b
+                .destination_table(&c)
+                .map_err(|e| pf_err("destination_table", anchor, e))?;
+            if *negated {
+                b.destination_negated()
+            } else {
+                b
+            }
         }
     };
     Ok(match port {
@@ -1079,13 +1095,14 @@ fn to_table_address(net: IpNet, anchor: &str) -> NetavarkResult<TableAddress> {
     }
 }
 
-fn replace_isolated_table(
+fn replace_anchor_table(
     pf: &Pfctl,
     anchor: &str,
     anchor_c: &CStr,
+    name: &str,
     addrs: &[IpNet],
 ) -> NetavarkResult<()> {
-    let table_name = cstr(ISOLATED_TABLE, "table")?;
+    let table_name = cstr(name, "table")?;
     let mut table = new_table(&table_name, anchor_c, TableFlags::PERSIST.bits() as u32)
         .map_err(|e| pf_err("new_table", anchor, e))?;
     pf.add_table(&mut table, 0)
@@ -1100,8 +1117,13 @@ fn replace_isolated_table(
     Ok(())
 }
 
-fn delete_isolated_table(pf: &Pfctl, anchor: &str, anchor_c: &CStr) -> NetavarkResult<()> {
-    let table_name = cstr(ISOLATED_TABLE, "table")?;
+fn delete_anchor_table(
+    pf: &Pfctl,
+    anchor: &str,
+    anchor_c: &CStr,
+    name: &str,
+) -> NetavarkResult<()> {
+    let table_name = cstr(name, "table")?;
     let mut table =
         new_table(&table_name, anchor_c, 0).map_err(|e| pf_err("new_table", anchor, e))?;
     if let Err(e) = pf.delete_table(&mut table, 0) {
@@ -1116,9 +1138,9 @@ fn replace_anchor(pf: &Pfctl, anchor: &str, spec: &AnchorSpec) -> NetavarkResult
     debug!("loading pf anchor {anchor} via libpfctl: {spec:?}");
     let anchor_c = cstr(anchor, "anchor")?;
 
-    // 1. Anchor-local `<isolated>` table (when this network is isolated).
-    if let Some(addrs) = &spec.isolated_table {
-        replace_isolated_table(pf, anchor, &anchor_c, addrs)?;
+    // 1. Anchor-local `<isolated>` or `<onlink>` table (when configured).
+    if let Some((table_name, addrs)) = &spec.table {
+        replace_anchor_table(pf, anchor, &anchor_c, table_name, addrs)?;
     }
 
     // 2. Atomically replace NAT, RDR, and filter rulesets on this anchor.
@@ -1145,9 +1167,12 @@ fn replace_anchor(pf: &Pfctl, anchor: &str, spec: &AnchorSpec) -> NetavarkResult
     }
     tx.commit().map_err(|e| pf_err("commit", anchor, e))?;
 
-    // 3. Remove any stale persistent `<isolated>` table if no longer isolated.
-    if spec.isolated_table.is_none() {
-        delete_isolated_table(pf, anchor, &anchor_c)?;
+    // 3. Remove any stale persistent anchor table not referenced by the new spec.
+    let active_table = spec.table.as_ref().map(|(name, _)| *name);
+    for candidate in [ISOLATED_TABLE, ONLINK_TABLE] {
+        if active_table != Some(candidate) {
+            delete_anchor_table(pf, anchor, &anchor_c, candidate)?;
+        }
     }
 
     Ok(())
@@ -1161,6 +1186,9 @@ fn anchor_exists(pf: &Pfctl, anchor: &str) -> NetavarkResult<bool> {
             Ok(anchors) => anchors,
             Err(e) if is_missing_table_err(&e) => return Ok(false),
             Err(e) if attempt < 3 && is_errno(&e, libc::EBUSY) => continue 'retry,
+            // Under heavy teardown churn, treat persistent EBUSY conservatively
+            // as potentially present so `flush_anchor` runs its idempotent clears.
+            Err(e) if is_errno(&e, libc::EBUSY) => return Ok(true),
             Err(e) => return Err(pf_err("anchors", parent, e)),
         };
         for entry in anchors {
@@ -1170,7 +1198,7 @@ fn anchor_exists(pf: &Pfctl, anchor: &str) -> NetavarkResult<bool> {
                 // emptied sibling anchor between `DIOCGETRULESETS` and
                 // `DIOCGETRULESET`, making the kernel return `EBUSY`.
                 Err(e) if attempt < 3 && is_errno(&e, libc::EBUSY) => continue 'retry,
-                Err(e) if is_errno(&e, libc::EBUSY) => return Ok(false),
+                Err(e) if is_errno(&e, libc::EBUSY) => return Ok(true),
                 Err(e) => return Err(pf_err("anchor_iter", parent, e)),
             };
             let full = format!("{parent}/{}", entry.name().to_string_lossy());
@@ -1180,7 +1208,7 @@ fn anchor_exists(pf: &Pfctl, anchor: &str) -> NetavarkResult<bool> {
         }
         return Ok(false);
     }
-    Ok(false)
+    Ok(true)
 }
 
 fn flush_anchor(pf: &Pfctl, anchor: &str) -> NetavarkResult<()> {
@@ -1338,7 +1366,7 @@ mod tests {
             Some("re0"),
             Some("re0"),
         );
-        assert_eq!(spec.isolated_table, None);
+        assert_eq!(spec.table, None);
         assert!(spec.rdr_rules.is_empty());
         assert!(spec.filter_rules.is_empty());
         assert_eq!(
@@ -1423,42 +1451,71 @@ mod tests {
             outbound_addr4: None,
             outbound_addr6: None,
         };
-        let sub: IpNet = "10.89.0.0/24".parse().unwrap();
-        let sub_ep = Endpoint::Subnet {
-            net: sub,
+        let iso_ep = Endpoint::Table {
+            name: "isolated".into(),
             negated: false,
         };
         let spec = network_spec(&setup, std::slice::from_ref(&setup), Some("re0"), None);
-        assert_eq!(spec.isolated_table, Some(vec![]));
+        assert_eq!(spec.table, Some(("isolated", vec![])));
         assert_eq!(spec.nat_rules.len(), 1);
+        // Must emit NO general `pass in quick` rules (never bypasses host pf.conf
+        // or leaks peer gateway DNS), allows `tagged netavark-rdr` outbound before
+        // `block out`, and blocks `<isolated>` in BOTH directions.
         assert_eq!(
             spec.filter_rules,
             vec![
                 FilterRule {
                     action: FilterAction::Pass,
-                    direction: Direction::In,
+                    direction: Direction::Out,
                     ifname: "nvtest0".into(),
                     family: Family::Inet,
-                    src: sub_ep.clone(),
-                    dst: sub_ep.clone(),
-                    tagged: None,
-                },
-                FilterRule {
-                    action: FilterAction::Pass,
-                    direction: Direction::In,
-                    ifname: "nvtest0".into(),
-                    family: Family::Inet,
-                    src: sub_ep.clone(),
-                    dst: Endpoint::DynIface("self".into()),
-                    tagged: None,
+                    src: Endpoint::Any,
+                    dst: Endpoint::Any,
+                    tagged: Some(RDR_TAG.into()),
                 },
                 FilterRule {
                     action: FilterAction::Block,
                     direction: Direction::In,
                     ifname: "nvtest0".into(),
                     family: Family::Inet,
-                    src: sub_ep.clone(),
-                    dst: Endpoint::Table("isolated".into()),
+                    src: Endpoint::Any,
+                    dst: iso_ep.clone(),
+                    tagged: None,
+                },
+                FilterRule {
+                    action: FilterAction::Block,
+                    direction: Direction::Out,
+                    ifname: "nvtest0".into(),
+                    family: Family::Inet,
+                    src: iso_ep.clone(),
+                    dst: Endpoint::Any,
+                    tagged: None,
+                },
+                FilterRule {
+                    action: FilterAction::Pass,
+                    direction: Direction::Out,
+                    ifname: "nvtest0".into(),
+                    family: Family::Inet6,
+                    src: Endpoint::Any,
+                    dst: Endpoint::Any,
+                    tagged: Some(RDR_TAG.into()),
+                },
+                FilterRule {
+                    action: FilterAction::Block,
+                    direction: Direction::In,
+                    ifname: "nvtest0".into(),
+                    family: Family::Inet6,
+                    src: Endpoint::Any,
+                    dst: iso_ep.clone(),
+                    tagged: None,
+                },
+                FilterRule {
+                    action: FilterAction::Block,
+                    direction: Direction::Out,
+                    ifname: "nvtest0".into(),
+                    family: Family::Inet6,
+                    src: iso_ep,
+                    dst: Endpoint::Any,
                     tagged: None,
                 },
             ]
@@ -1481,9 +1538,9 @@ mod tests {
             ]),
             ..setup
         };
-        let sub6_ep = Endpoint::Subnet {
-            net: "fd00:89::/64".parse().unwrap(),
-            negated: false,
+        let not_onlink = Endpoint::Table {
+            name: "onlink".into(),
+            negated: true,
         };
         let internal_spec = network_spec(
             &setup,
@@ -1491,27 +1548,37 @@ mod tests {
             Some("re0"),
             Some("re0"),
         );
-        assert_eq!(internal_spec.isolated_table, None);
+        assert_eq!(
+            internal_spec.table,
+            Some((
+                "onlink",
+                vec![
+                    "10.89.0.0/24".parse().unwrap(),
+                    "::/128".parse().unwrap(),
+                    "fd00:89::/64".parse().unwrap(),
+                    "fe80::/10".parse().unwrap(),
+                    "ff02::/16".parse().unwrap(),
+                ]
+            ))
+        );
         assert!(internal_spec.nat_rules.is_empty());
+        assert!(
+            internal_spec
+                .filter_rules
+                .iter()
+                .all(|r| r.action == FilterAction::Block),
+            "internal networks must emit only block rules"
+        );
         assert_eq!(
             internal_spec.filter_rules,
             vec![
                 FilterRule {
-                    action: FilterAction::Pass,
+                    action: FilterAction::Block,
                     direction: Direction::In,
                     ifname: "nvtest0".into(),
                     family: Family::Inet,
-                    src: sub_ep.clone(),
-                    dst: sub_ep.clone(),
-                    tagged: None,
-                },
-                FilterRule {
-                    action: FilterAction::Pass,
-                    direction: Direction::In,
-                    ifname: "nvtest0".into(),
-                    family: Family::Inet,
-                    src: sub_ep.clone(),
-                    dst: Endpoint::DynIface("nvtest0".into()),
+                    src: not_onlink.clone(),
+                    dst: Endpoint::Any,
                     tagged: None,
                 },
                 FilterRule {
@@ -1519,38 +1586,26 @@ mod tests {
                     direction: Direction::In,
                     ifname: "nvtest0".into(),
                     family: Family::Inet,
-                    src: sub_ep,
+                    src: Endpoint::Any,
+                    dst: not_onlink.clone(),
+                    tagged: None,
+                },
+                FilterRule {
+                    action: FilterAction::Block,
+                    direction: Direction::Out,
+                    ifname: "nvtest0".into(),
+                    family: Family::Inet,
+                    src: not_onlink.clone(),
                     dst: Endpoint::Any,
                     tagged: None,
                 },
                 FilterRule {
-                    action: FilterAction::Pass,
-                    direction: Direction::In,
+                    action: FilterAction::Block,
+                    direction: Direction::Out,
                     ifname: "nvtest0".into(),
-                    family: Family::Inet6,
-                    src: sub6_ep.clone(),
-                    dst: sub6_ep.clone(),
-                    tagged: None,
-                },
-                FilterRule {
-                    action: FilterAction::Pass,
-                    direction: Direction::In,
-                    ifname: "nvtest0".into(),
-                    family: Family::Inet6,
-                    src: sub6_ep.clone(),
-                    dst: Endpoint::DynIface("nvtest0".into()),
-                    tagged: None,
-                },
-                FilterRule {
-                    action: FilterAction::Pass,
-                    direction: Direction::In,
-                    ifname: "nvtest0".into(),
-                    family: Family::Inet6,
-                    src: sub6_ep.clone(),
-                    dst: Endpoint::Subnet {
-                        net: "ff02::/16".parse().unwrap(),
-                        negated: false,
-                    },
+                    family: Family::Inet,
+                    src: Endpoint::Any,
+                    dst: not_onlink.clone(),
                     tagged: None,
                 },
                 FilterRule {
@@ -1558,8 +1613,35 @@ mod tests {
                     direction: Direction::In,
                     ifname: "nvtest0".into(),
                     family: Family::Inet6,
-                    src: sub6_ep,
+                    src: not_onlink.clone(),
                     dst: Endpoint::Any,
+                    tagged: None,
+                },
+                FilterRule {
+                    action: FilterAction::Block,
+                    direction: Direction::In,
+                    ifname: "nvtest0".into(),
+                    family: Family::Inet6,
+                    src: Endpoint::Any,
+                    dst: not_onlink.clone(),
+                    tagged: None,
+                },
+                FilterRule {
+                    action: FilterAction::Block,
+                    direction: Direction::Out,
+                    ifname: "nvtest0".into(),
+                    family: Family::Inet6,
+                    src: not_onlink.clone(),
+                    dst: Endpoint::Any,
+                    tagged: None,
+                },
+                FilterRule {
+                    action: FilterAction::Block,
+                    direction: Direction::Out,
+                    ifname: "nvtest0".into(),
+                    family: Family::Inet6,
+                    src: Endpoint::Any,
+                    dst: not_onlink,
                     tagged: None,
                 },
             ]
@@ -1593,27 +1675,33 @@ mod tests {
 
         let strict_spec = network_spec(&all[0], &all, Some("re0"), Some("re0"));
         assert_eq!(
-            strict_spec.isolated_table,
-            Some(vec![
-                "10.89.2.0/24".parse().unwrap(),
-                "10.89.3.0/24".parse().unwrap(),
-                "10.89.4.0/24".parse().unwrap(),
-                "10.89.5.0/24".parse().unwrap(),
-                "fd00:3::/64".parse().unwrap(),
-            ])
+            strict_spec.table,
+            Some((
+                "isolated",
+                vec![
+                    "10.89.2.0/24".parse().unwrap(),
+                    "10.89.3.0/24".parse().unwrap(),
+                    "10.89.4.0/24".parse().unwrap(),
+                    "10.89.5.0/24".parse().unwrap(),
+                    "fd00:3::/64".parse().unwrap(),
+                ]
+            ))
         );
         assert_eq!(strict_spec.nat_rules.len(), 2);
         assert_eq!(strict_spec.filter_rules.len(), 6);
 
         let normal_spec = network_spec(&all[2], &all, Some("re0"), Some("re0"));
         assert_eq!(
-            normal_spec.isolated_table,
-            Some(vec![
-                "10.89.1.0/24".parse().unwrap(),
-                "10.89.2.0/24".parse().unwrap(),
-                "10.89.5.0/24".parse().unwrap(),
-                "fd00:1::/64".parse().unwrap(),
-            ])
+            normal_spec.table,
+            Some((
+                "isolated",
+                vec![
+                    "10.89.1.0/24".parse().unwrap(),
+                    "10.89.2.0/24".parse().unwrap(),
+                    "10.89.5.0/24".parse().unwrap(),
+                    "fd00:1::/64".parse().unwrap(),
+                ]
+            ))
         );
 
         assert!(!peer_needs_reload(&all[2], &all[3]));
@@ -1934,17 +2022,19 @@ mod tests {
             IsolateOption::Strict,
             false,
         );
-        net_a.bridge_name = "lo0".into();
+        // Use a non-existent dummy interface name so live host traffic on `lo0`
+        // is never affected while kernel transactions run.
+        net_a.bridge_name = "nvci0".into();
         let mut net_b = net(
             "citest_b",
             vec!["10.254.2.0/24", "fd00:254:2::/64"],
             IsolateOption::Strict,
             false,
         );
-        net_b.bridge_name = "lo0".into();
+        net_b.bridge_name = "nvci1".into();
         let all = vec![net_a, net_b];
 
-        let isolated_spec = network_spec(&all[0], &all, Some("lo0"), Some("lo0"));
+        let isolated_spec = network_spec(&all[0], &all, Some("nvci0"), Some("nvci0"));
         replace_anchor(&pf, &net_anchor, &isolated_spec).expect("commit isolated network anchor");
         assert!(anchor_exists(&pf, &net_anchor).unwrap());
 
@@ -1955,19 +2045,34 @@ mod tests {
         assert!(anchor_exists(&pf, &iso_flush_anchor).unwrap());
         flush_anchor(&pf, &iso_flush_anchor).expect("direct flush isolated anchor");
 
-        // Transition isolated -> open to exercise delete_isolated_table in kernel.
+        // Transition isolated -> internal (`!<onlink>` negated table in kernel) -> open.
+        let mut internal_net = net(
+            "citest_a",
+            vec!["10.254.1.0/24", "fd00:254:1::/64"],
+            IsolateOption::Strict,
+            true,
+        );
+        internal_net.bridge_name = "nvci0".into();
+        let internal_spec = network_spec(
+            &internal_net,
+            std::slice::from_ref(&internal_net),
+            Some("nvci0"),
+            Some("nvci0"),
+        );
+        replace_anchor(&pf, &net_anchor, &internal_spec).expect("commit internal network anchor");
+
         let mut open_net = net(
             "citest_a",
             vec!["10.254.1.0/24", "fd00:254:1::/64"],
             IsolateOption::Never,
             false,
         );
-        open_net.bridge_name = "lo0".into();
+        open_net.bridge_name = "nvci0".into();
         let open_spec = network_spec(
             &open_net,
             std::slice::from_ref(&open_net),
-            Some("lo0"),
-            Some("lo0"),
+            Some("nvci0"),
+            Some("nvci0"),
         );
         replace_anchor(&pf, &net_anchor, &open_spec).expect("commit open network anchor");
 
@@ -1997,7 +2102,7 @@ mod tests {
                 internal: false,
                 snat_all,
             };
-            let bridge = |_: &IpNet| Some("lo0".to_string());
+            let bridge = |_: &IpNet| Some("nvci0".to_string());
             replace_anchor(&pf, &dns_anc, &dns_spec(&setup)).expect("commit dns anchor");
             assert!(anchor_exists(&pf, &dns_anc).unwrap());
             let ctr_spec = container_spec(&setup, &bridge).unwrap();

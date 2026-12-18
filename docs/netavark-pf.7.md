@@ -28,7 +28,7 @@ Without these lines pf still accepts the anchor rules, but never evaluates them:
 The older root-ruleset `table <netavark-subnets> persist` and `table <netavark-isolated> persist` declarations are no longer needed; keeping them in an existing `pf.conf` is harmless, though Netavark leaves them empty.
 
 Netavark adds no general `pass` rules for ordinary container traffic.
-A ruleset that blocks by default must pass traffic to and from the container bridges or subnets itself (for example `pass on podman0`, or `pass from 10.88.0.0/16` and `pass to 10.88.0.0/16`).
+A ruleset that blocks by default must pass traffic to and from the container subnets itself after `anchor "netavark/*"` (for example `pass from 10.88.0.0/16` and `pass to 10.88.0.0/16`, which also covers bridge member `epair` interfaces when `net.link.bridge.pfil_member=1`).
 For published ports, `rdr pass` admits redirected connections on entry with `tag netavark-rdr` and a `pass out quick` rule on the destination bridge creates outbound state so redirected traffic reaches the container and replies pass `<isolated>`.
 
 To reach published ports through the host's own addresses, including `127.0.0.1`, set `net.pf.filter_local` before pf is enabled:
@@ -65,8 +65,8 @@ When `dns_bind_port` is set to a port other than 53, per-container port-53 redir
 
 Each isolated network anchor carries its own `table <isolated>` listing the subnets of the peer Netavark networks it may not reach (`isolate=strict` lists every other Netavark subnet; `isolate=true` lists the subnets of other isolated networks).
 Netavark updates the `<isolated>` tables across active network anchors whenever a network is set up or torn down.
-Isolation matches the nftables driver: an isolated network cannot open connections to other Netavark networks (with `isolate=strict`, any of them; otherwise, the isolated ones), while published ports remain reachable across networks because `rdr pass` sets `tag netavark-rdr` and the container anchor creates outbound state on the destination bridge.
-Internal networks reach only their gateway.
+Isolation matches the nftables driver: an isolated network blocks traffic both entering and leaving its bridge to or from `<isolated>` peer subnets (with `isolate=strict`, every other Netavark subnet; otherwise, the isolated ones), while published ports remain reachable across networks because `rdr pass` sets `tag netavark-rdr` and a `pass out quick ... tagged netavark-rdr` rule creates outbound state on the destination bridge.
+Internal networks carry an `<onlink>` table of their own subnets (plus IPv6 link-local Neighbor Discovery prefixes when IPv6 is enabled) and block traffic entering or leaving the bridge outside `<onlink>`.
 
 The anchors can be listed with:
 

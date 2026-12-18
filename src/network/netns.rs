@@ -107,19 +107,178 @@ mod freebsd {
         }
 
         /// Open a netlink socket that acts in the jail's vnet.
+        ///
+        /// Uses an async-signal-safe forked helper with zero heap allocations
+        /// in the child so it is safe both in single-threaded CLI invocations
+        /// and inside the multi-threaded Tokio `netavark dhcp-proxy` daemon.
         pub fn netlink_socket<P: NetlinkFamily>(&self) -> NetavarkResult<Socket<P>> {
             if self.jid < 0 {
                 return Socket::new();
             }
-            let fd = in_jail(self.jid, || {
-                RawSocket::new(P::PROTOCOL)
-                    .map(|s| Some(OwnedFd::from(s)))
-                    .map_err(|e| format!("open netlink socket: {e}"))
-            })?
-            .ok_or_else(|| NetavarkError::msg("no netlink socket received from the jail"))?;
+            let fd = open_netlink_in_jail(self.jid, P::PROTOCOL)?;
             let raw = unsafe { RawSocket::from_raw_fd(fd.into_raw_fd()) };
             Socket::from_raw(raw).wrap("init netlink socket")
         }
+    }
+
+    // From <sys/socket.h>.
+    const AF_NETLINK: libc::c_int = 38;
+
+    /// Fork, `jail_attach(jid)`, open a raw netlink socket, and pass it back via
+    /// `SCM_RIGHTS` using only stack buffers and async-signal-safe syscalls in
+    /// the child process.
+    fn open_netlink_in_jail(jid: libc::c_int, protocol: isize) -> NetavarkResult<OwnedFd> {
+        let mut sv = [-1 as RawFd; 2];
+        if unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                0,
+                sv.as_mut_ptr(),
+            )
+        } != 0
+        {
+            return Err(NetavarkError::msg(format!(
+                "socketpair: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        let parent_sock = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+        let child_sock = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return Err(NetavarkError::msg(format!(
+                "fork: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        if pid == 0 {
+            let cfd = child_sock.as_raw_fd();
+            let _ = unsafe { libc::close(parent_sock.as_raw_fd()) };
+            let mut report = [0i32; 2];
+            let mut nl_fd: RawFd = -1;
+            if jid >= 0 && unsafe { libc::jail_attach(jid) } != 0 {
+                report = [1, unsafe { *libc::__error() }];
+            } else {
+                let fd = unsafe {
+                    libc::socket(
+                        AF_NETLINK,
+                        libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                        protocol as libc::c_int,
+                    )
+                };
+                if fd >= 0 {
+                    nl_fd = fd;
+                } else {
+                    report = [2, unsafe { *libc::__error() }];
+                }
+            }
+            let mut iov = libc::iovec {
+                iov_base: report.as_mut_ptr() as *mut libc::c_void,
+                iov_len: mem::size_of_val(&report),
+            };
+            #[repr(C)]
+            struct CmsgBuf {
+                hdr: libc::cmsghdr,
+                pad: [u8; 32],
+            }
+            let mut cbuf: CmsgBuf = unsafe { mem::zeroed() };
+            let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            if nl_fd >= 0 {
+                let space =
+                    unsafe { libc::CMSG_SPACE(mem::size_of::<RawFd>() as libc::c_uint) } as usize;
+                let len = unsafe { libc::CMSG_LEN(mem::size_of::<RawFd>() as libc::c_uint) }
+                    as libc::socklen_t;
+                msg.msg_control = &mut cbuf as *mut _ as *mut libc::c_void;
+                msg.msg_controllen = space as libc::socklen_t;
+                let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+                if !cmsg.is_null() {
+                    unsafe {
+                        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+                        (*cmsg).cmsg_len = len;
+                        std::ptr::copy_nonoverlapping(
+                            &nl_fd as *const RawFd as *const u8,
+                            libc::CMSG_DATA(cmsg),
+                            mem::size_of::<RawFd>(),
+                        );
+                    }
+                }
+            }
+            let _ = unsafe { libc::sendmsg(cfd, &msg, 0) };
+            if nl_fd >= 0 {
+                let _ = unsafe { libc::close(nl_fd) };
+            }
+            unsafe { libc::_exit(if report[0] == 0 { 0 } else { 1 }) };
+        }
+
+        drop(child_sock);
+        let mut report = [0i32; 2];
+        let report_bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                report.as_mut_ptr() as *mut u8,
+                mem::size_of_val(&report),
+            )
+        };
+        let mut cmsg = nix::cmsg_space!([RawFd; 1]);
+        let mut iov = [IoSliceMut::new(report_bytes)];
+        let recv_res = loop {
+            match recvmsg::<UnixAddr>(
+                parent_sock.as_raw_fd(),
+                &mut iov,
+                Some(&mut cmsg),
+                MsgFlags::MSG_CMSG_CLOEXEC,
+            ) {
+                Err(nix::errno::Errno::EINTR) => continue,
+                other => break other,
+            }
+        };
+        let mut status: libc::c_int = 0;
+        while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINTR) {
+                return Err(NetavarkError::msg(format!("waitpid({pid}): {err}")));
+            }
+        }
+        let msg = match recv_res {
+            Ok(msg) => msg,
+            Err(e) => {
+                if libc::WIFSIGNALED(status) {
+                    return Err(NetavarkError::msg(format!(
+                        "jail child killed by signal {}",
+                        libc::WTERMSIG(status)
+                    )));
+                }
+                return Err(NetavarkError::msg(format!("recvmsg: {e}")));
+            }
+        };
+        let mut fd = None;
+        for c in msg
+            .cmsgs()
+            .map_err(|e| NetavarkError::msg(format!("cmsgs: {e}")))?
+        {
+            if let ControlMessageOwned::ScmRights(fds) = c {
+                fd = fds.first().map(|&f| unsafe { OwnedFd::from_raw_fd(f) });
+            }
+        }
+        if msg.bytes != mem::size_of_val(&report) {
+            return Err(NetavarkError::msg(format!(
+                "jail child exited without a reply (status=0x{status:x})"
+            )));
+        }
+        if report[0] != 0 {
+            let os_err = io::Error::from_raw_os_error(report[1]);
+            let op = if report[0] == 1 {
+                format!("jail_attach({jid})")
+            } else {
+                "open netlink socket".to_string()
+            };
+            return Err(NetavarkError::msg(format!("{op}: {os_err}")));
+        }
+        fd.ok_or_else(|| NetavarkError::msg("no netlink socket received from the jail"))
     }
 
     fn iovec(base: *mut libc::c_void, len: usize) -> libc::iovec {
@@ -138,7 +297,7 @@ mod freebsd {
     ) -> NetavarkResult<Option<OwnedFd>> {
         let (parent_sock, child_sock) = socketpair(
             AddressFamily::Unix,
-            SockType::Datagram,
+            SockType::SeqPacket,
             None,
             SockFlag::SOCK_CLOEXEC,
         )
@@ -153,7 +312,10 @@ mod freebsd {
                         io::Error::last_os_error()
                     ))
                 } else {
-                    child()
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(child)) {
+                        Ok(res) => res,
+                        Err(_) => Err("jail child panicked".to_string()),
+                    }
                 };
                 let (payload, fd) = match outcome {
                     Ok(fd) => (vec![b'0'], fd),
@@ -184,13 +346,23 @@ mod freebsd {
                 let mut cmsg = nix::cmsg_space!([RawFd; 1]);
                 let (len, fd) = {
                     let mut iov = [IoSliceMut::new(&mut buf)];
-                    let msg = recvmsg::<UnixAddr>(
-                        parent_sock.as_raw_fd(),
-                        &mut iov,
-                        Some(&mut cmsg),
-                        MsgFlags::empty(),
-                    );
+                    let msg = loop {
+                        match recvmsg::<UnixAddr>(
+                            parent_sock.as_raw_fd(),
+                            &mut iov,
+                            Some(&mut cmsg),
+                            MsgFlags::MSG_CMSG_CLOEXEC,
+                        ) {
+                            Err(nix::errno::Errno::EINTR) => continue,
+                            other => break other,
+                        }
+                    };
                     let status = waitpid(pid, None);
+                    if let Ok(WaitStatus::Signaled(_, sig, _)) = status {
+                        return Err(NetavarkError::msg(format!(
+                            "jail child killed by signal {sig}"
+                        )));
+                    }
                     let msg = msg.map_err(|e| NetavarkError::msg(format!("recvmsg: {e}")))?;
                     let mut fd = None;
                     for c in msg
@@ -204,11 +376,6 @@ mod freebsd {
                     if msg.bytes == 0 {
                         return Err(NetavarkError::msg(format!(
                             "jail child exited without a reply: {status:?}"
-                        )));
-                    }
-                    if let Ok(WaitStatus::Signaled(_, sig, _)) = status {
-                        return Err(NetavarkError::msg(format!(
-                            "jail child killed by signal {sig}"
                         )));
                     }
                     (msg.bytes, fd)

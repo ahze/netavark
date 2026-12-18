@@ -65,6 +65,7 @@ const BRDGADD: libc::c_ulong = 0;
 const BRDGGIFS: libc::c_ulong = 6;
 const BRDGSIFPVID: libc::c_ulong = 31;
 const BRDGGFLAGS: libc::c_ulong = 34;
+const BRDGGDEFPVID: libc::c_ulong = 36;
 const IFBRF_VLANFILTER: u32 = 1 << 0;
 
 /// `struct ifbreq` from `<net/if_bridgevar.h>`.
@@ -182,34 +183,33 @@ pub fn set_description(name: &str, descr: &str) -> io::Result<()> {
 
 /// Read the interface description, returning an empty string when unset.
 pub fn interface_description(name: &str) -> io::Result<String> {
-    let mut buf = vec![0u8; 256];
-    let mut req = ifreq(name)?;
-    req.ifr_ifru.ifru_buffer = libc::ifreq_buffer {
-        length: buf.len(),
-        buffer: buf.as_mut_ptr() as *mut libc::c_void,
-    };
-    if let Err(err) = ioctl(SIOCGIFDESCR, &mut req as *mut _ as *mut libc::c_void) {
-        if err.raw_os_error() == Some(libc::ENAMETOOLONG) {
-            let needed = unsafe { req.ifr_ifru.ifru_buffer.length };
-            if needed > buf.len() {
-                buf.resize(needed, 0);
-                req = ifreq(name)?;
-                req.ifr_ifru.ifru_buffer = libc::ifreq_buffer {
-                    length: buf.len(),
-                    buffer: buf.as_mut_ptr() as *mut libc::c_void,
-                };
-                ioctl(SIOCGIFDESCR, &mut req as *mut _ as *mut libc::c_void)?;
-            } else {
-                return Err(err);
+    let mut cap = 256usize;
+    loop {
+        let mut buf = vec![0u8; cap];
+        let mut req = ifreq(name)?;
+        req.ifr_ifru.ifru_buffer = libc::ifreq_buffer {
+            length: buf.len(),
+            buffer: buf.as_mut_ptr() as *mut libc::c_void,
+        };
+        if let Err(err) = ioctl(SIOCGIFDESCR, &mut req as *mut _ as *mut libc::c_void) {
+            if err.raw_os_error() == Some(libc::ENOMSG) {
+                return Ok(String::new());
             }
-        } else {
             return Err(err);
         }
+        let out_buf = unsafe { req.ifr_ifru.ifru_buffer };
+        if out_buf.buffer.is_null() {
+            if out_buf.length > cap && out_buf.length <= 65536 {
+                cap = out_buf.length;
+                continue;
+            }
+            return Ok(String::new());
+        }
+        let filled = out_buf.length.min(buf.len());
+        let slice = &buf[..filled];
+        let nul_pos = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        return Ok(String::from_utf8_lossy(&slice[..nul_pos]).into_owned());
     }
-    let filled = unsafe { req.ifr_ifru.ifru_buffer.length }.min(buf.len());
-    let slice = &buf[..filled];
-    let nul_pos = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    Ok(String::from_utf8_lossy(&slice[..nul_pos]).into_owned())
 }
 
 /// Move an interface into the vnet of jail `jid`. Its addresses are gone
@@ -232,6 +232,8 @@ pub fn bridge_add_member(bridge: &str, member: &str) -> io::Result<()> {
 }
 
 /// Return whether `ifconfig <bridge> vlanfilter` (`IFBRF_VLANFILTER`) is enabled.
+/// On FreeBSD < 15.0 (where `BRDGGFLAGS` does not exist and returns `EINVAL`),
+/// returns `Ok(false)`.
 pub fn bridge_has_vlanfilter(bridge: &str) -> io::Result<bool> {
     let mut flags: u32 = 0;
     let mut drv: libc::ifdrv = unsafe { mem::zeroed() };
@@ -239,8 +241,51 @@ pub fn bridge_has_vlanfilter(bridge: &str) -> io::Result<bool> {
     drv.ifd_cmd = BRDGGFLAGS;
     drv.ifd_len = mem::size_of::<u32>();
     drv.ifd_data = &mut flags as *mut _ as *mut libc::c_void;
-    ioctl(SIOCGDRVSPEC, &mut drv as *mut _ as *mut libc::c_void)?;
-    Ok((flags & IFBRF_VLANFILTER) != 0)
+    match ioctl(SIOCGDRVSPEC, &mut drv as *mut _ as *mut libc::c_void) {
+        Ok(()) => Ok((flags & IFBRF_VLANFILTER) != 0),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOTTY | libc::EOPNOTSUPP)
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Return the bridge's `defuntagged` default PVID (`BRDGGDEFPVID`), or `0` if unset.
+pub fn bridge_default_pvid(bridge: &str) -> io::Result<u16> {
+    // `struct ifbrparam` is a 4-byte union (`uint32_t` / `uint16_t` / `uint8_t`);
+    // `[u16; 2]` reads `ifbrpu_int16` at offset 0 on both little- and big-endian.
+    let mut param = [0u16; 2];
+    let mut drv: libc::ifdrv = unsafe { mem::zeroed() };
+    set_name(&mut drv.ifd_name, bridge)?;
+    drv.ifd_cmd = BRDGGDEFPVID;
+    drv.ifd_len = mem::size_of_val(&param);
+    drv.ifd_data = param.as_mut_ptr() as *mut libc::c_void;
+    match ioctl(SIOCGDRVSPEC, &mut drv as *mut _ as *mut libc::c_void) {
+        Ok(()) => Ok(param[0]),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOTTY | libc::EOPNOTSUPP)
+            ) =>
+        {
+            Ok(0)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Return whether attaching a member without `-o vlan=` would drop all untagged
+/// frames on `bridge` (`vlanfilter` enabled with no `defuntagged` PVID).
+pub fn bridge_requires_explicit_vlan(bridge: &str) -> io::Result<bool> {
+    if !bridge_has_vlanfilter(bridge)? {
+        return Ok(false);
+    }
+    Ok(bridge_default_pvid(bridge)? == 0)
 }
 
 /// Set the untagged PVID (`ifconfig <bridge> untagged <member> <pvid>`) on a
