@@ -85,5 +85,5 @@ jobs:
         sudo pfctl -e || true
         sudo env PATH="$PATH" HOME="$HOME" CARGO_TERM_COLOR=always LIBCLANG_PATH="$LIBCLANG_PATH" \
           cargo test --lib firewall::pf::tests::kernel_pf_anchor_roundtrip -- --ignored --exact
-        sudo env NETAVARK_BIN="$PWD/target/debug/netavark" timeout 300 sh ./test/freebsd-smoke.sh
+        sudo env NETAVARK_BIN="$PWD/target/debug/netavark" timeout --foreground 300 sh ./test/freebsd-smoke.sh
         EOF

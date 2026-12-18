@@ -12,6 +12,7 @@ WORK="$(mktemp -d /tmp/nv-ci-smoke.XXXXXX)"
 CFG="$WORK/config"
 RUN="$WORK/run"
 mkdir -p "$CFG" "$RUN"
+export NETAVARK_PROXY_RUN_DIR_ENV="$RUN"
 
 kldload pf >/dev/null 2>&1 || true
 kldload if_bridge >/dev/null 2>&1 || true
@@ -34,6 +35,7 @@ cleanup() {
             kill "$pid" 2>/dev/null || true
         fi
     done
+    pkill -f "dhcp-proxy --dir $RUN" 2>/dev/null || true
     for j in nvsmk_s nvsmk_o nvsmk_i nvsmk_v nvsmk_d; do
         jail -r "$j" >/dev/null 2>&1
     done
