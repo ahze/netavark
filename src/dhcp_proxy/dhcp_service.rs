@@ -411,6 +411,15 @@ fn update_lease_ip(
             .wrap("get interface in netns")?;
         sock.add_addr(link.header.index, &ipnet::IpNet::V4(new_net))
             .wrap("add new addr")?;
+        // FreeBSD `SIOCAIFADDR` updates the netmask in place when the IPv4
+        // address is unchanged, whereas `SIOCDIFADDR` matches by IPv4 address
+        // alone and would remove the updated address completely.
+        #[cfg(target_os = "freebsd")]
+        if new_net.addr() != old_net.addr() {
+            sock.del_addr(link.header.index, &ipnet::IpNet::V4(old_net))
+                .wrap("remove old addrs")?;
+        }
+        #[cfg(not(target_os = "freebsd"))]
         sock.del_addr(link.header.index, &ipnet::IpNet::V4(old_net))
             .wrap("remove old addrs")?;
     }
@@ -443,6 +452,17 @@ fn update_lease_ip(
                     metric: None,
                     route_type: RouteType::Unicast,
                 };
+                #[cfg(target_os = "freebsd")]
+                match sock.add_route(&route) {
+                    Ok(_) => {}
+                    Err(err) => match err.unwrap() {
+                        // In multi-homed containers, another network may already
+                        // own FIB 0's default route (matching initial setup).
+                        NetavarkError::Netlink(e) if -e.raw_code() == libc::EEXIST => {}
+                        _ => return Err(err),
+                    },
+                }
+                #[cfg(not(target_os = "freebsd"))]
                 sock.add_route(&route)?;
             }
         }

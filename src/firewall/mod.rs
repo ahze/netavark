@@ -18,7 +18,7 @@ pub mod pf;
 pub mod state;
 
 /// Max length of the network hash used in firewall object names.
-pub const MAX_HASH_SIZE: usize = 13;
+pub(crate) const MAX_HASH_SIZE: usize = 13;
 
 const FIREWALLD: &str = "firewalld";
 const NFTABLES: &str = "nftables";

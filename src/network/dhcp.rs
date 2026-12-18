@@ -273,9 +273,13 @@ fn release_dhcp_lease_freebsd(nvp_config: NetworkConfig) -> NetavarkResult<()> {
         return Ok(());
     }
     let uds_str = uds_path.to_string_lossy().into_owned();
-    block_on_freebsd_proxy(nvp_config.drop_lease(&uds_str))
-        .map(|_| ())
-        .map_err(|e| NetavarkError::Message(e.to_string()))
+    match block_on_freebsd_proxy(nvp_config.drop_lease(&uds_str)) {
+        Ok(_) => Ok(()),
+        // If the proxy exited on its inactivity timeout between our socket probe
+        // and the gRPC call, no active lease remains in the proxy.
+        Err(_) if std::os::unix::net::UnixStream::connect(&uds_path).is_err() => Ok(()),
+        Err(e) => Err(NetavarkError::Message(e.to_string())),
+    }
 }
 
 /// FreeBSD has no systemd socket activation; auto-start `netavark dhcp-proxy`

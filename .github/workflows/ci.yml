@@ -34,6 +34,7 @@ jobs:
   freebsd:
     name: FreeBSD
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
     - uses: actions/checkout@v7
     - name: Set up Lima
@@ -66,8 +67,8 @@ jobs:
         tar czf - --exclude=.git . | ssh lima-freebsd 'mkdir -p /tmp/netavark && tar xzf - -C /tmp/netavark'
     - name: Install dependencies
       run: |
-        ssh lima-freebsd 'sudo env ASSUME_ALWAYS_YES=yes pkg install -y rust protobuf libpfctl llvm'
-    - name: Clippy and unit tests
+        ssh lima-freebsd 'sudo env ASSUME_ALWAYS_YES=yes pkg install -y rust protobuf libpfctl llvm go-md2man'
+    - name: Clippy, docs, unit tests, and kernel smoke test
       run: |
         ssh lima-freebsd 'sh -eux' <<'EOF'
         cd /tmp/netavark
@@ -76,9 +77,13 @@ jobs:
         rustc --version
         cargo clippy -p netavark -- -D warnings
         cargo check --all-targets
+        go-md2man -in docs/netavark.1.md -out /tmp/netavark.1
+        go-md2man -in docs/netavark-pf.7.md -out /tmp/netavark-pf.7
         cargo test
+        cargo build --bin netavark
         sudo kldload pf || true
         sudo pfctl -e || true
         sudo env PATH="$PATH" HOME="$HOME" CARGO_TERM_COLOR=always LIBCLANG_PATH="$LIBCLANG_PATH" \
           cargo test --lib firewall::pf::tests::kernel_pf_anchor_roundtrip -- --ignored --exact
+        sudo env NETAVARK_BIN="$PWD/target/debug/netavark" timeout 300 sh ./test/freebsd-smoke.sh
         EOF

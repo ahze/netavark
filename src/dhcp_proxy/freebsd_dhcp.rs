@@ -479,7 +479,17 @@ impl DhcpV4Client {
                 }
                 _ => (BROADCAST_MAC, Ipv4Addr::BROADCAST),
             };
-            self.send_dhcp(
+            let limit = if !rebinding && t2_at > req_sent {
+                t2_at
+            } else {
+                expire_at
+            };
+            let rem = limit.saturating_duration_since(req_sent);
+            let wait = (rem / 2)
+                .clamp(Duration::from_secs(1), Duration::from_secs(60))
+                .min(rem.max(Duration::from_millis(250)));
+
+            if let Err(err) = self.send_dhcp(
                 dst_mac,
                 active.lease.yiaddr,
                 dst_ip,
@@ -490,17 +500,17 @@ impl DhcpV4Client {
                 active.lease.yiaddr,
                 None,
                 None,
-            )?;
-
-            let limit = if !rebinding && t2_at > req_sent {
-                t2_at
-            } else {
-                expire_at
-            };
-            let rem = limit.saturating_duration_since(req_sent);
-            let wait = (rem / 2)
-                .clamp(Duration::from_secs(1), Duration::from_secs(60))
-                .min(rem.max(Duration::from_millis(250)));
+            ) {
+                if err.kind() == FreebsdDhcpErrorKind::Detached {
+                    return Err(err);
+                }
+                log::warn!(
+                    "transient DHCPREQUEST write error on {} ({err}); retrying before lease expiry",
+                    self.iface
+                );
+                tokio::time::sleep(wait).await;
+                continue;
+            }
 
             if let Some(pkt) = self
                 .recv_matching(xid, Instant::now() + wait, |m| {
@@ -1201,8 +1211,13 @@ fn push_ipv4_list(val: &[u8], dst: &mut Vec<Ipv4Addr>) {
 }
 
 fn opt_str(val: &[u8]) -> Option<String> {
-    let s = std::str::from_utf8(val).ok()?.trim_end_matches('\0');
-    (!s.is_empty()).then(|| s.to_string())
+    let s = std::str::from_utf8(val).ok()?.trim_end_matches('\0').trim();
+    // Allow only `[A-Za-z0-9._-]` (rejecting control characters and whitespace)
+    // so hostile DHCP options cannot inject lines or directives into `/etc/resolv.conf`.
+    let valid = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    valid.then(|| s.to_string())
 }
 
 fn default_classful_mask(ip: Ipv4Addr) -> Ipv4Addr {
@@ -1406,5 +1421,9 @@ mod tests {
         assert_eq!(parsed.lease.lease_time_sec, 120);
         assert_eq!(parsed.lease.t1_sec, 50);
         assert_eq!(parsed.lease.t2_sec, 100);
+
+        assert_eq!(opt_str(b"example.lan\0"), Some("example.lan".to_string()));
+        assert_eq!(opt_str(b"lan\nnameserver 1.2.3.4"), None);
+        assert_eq!(opt_str(b"lan;evil"), None);
     }
 }

@@ -137,7 +137,9 @@ impl<W: Write + Clear + Send + 'static> NetavarkProxy for NetavarkProxyService<W
                 log::debug!("Request dropped, aborting DORA");
                 return Err(Status::new(Code::Aborted, "client disconnected"));
             }
-            let get_lease = process_setup(network_config, timeout, cache, task_map);
+            #[cfg(target_os = "freebsd")]
+            let req_mac = network_config.container_mac_addr.clone();
+            let get_lease = process_setup(network_config, timeout, cache.clone(), task_map.clone());
             // watch the client and the lease, which ever finishes first return
             let get_lease: NetavarkLease = tokio::select! {
                 _ = &mut rx => {
@@ -152,6 +154,25 @@ impl<W: Write + Clear + Send + 'static> NetavarkProxy for NetavarkProxyService<W
             // check after lease was found that the client is still there
             if rx.try_recv() == Err(TryRecvError::Closed) {
                 log::debug!("Request dropped, aborting DORA");
+                #[cfg(target_os = "freebsd")]
+                {
+                    let old_svc =
+                        task_map
+                            .lock()
+                            .expect("lock tasks")
+                            .remove(&req_mac)
+                            .map(|entry| {
+                                entry.1.abort();
+                                entry.0
+                            });
+                    if let Some(svc) = old_svc {
+                        let _ = svc.lock().await.release_lease().await;
+                    }
+                    let _ = cache
+                        .lock()
+                        .expect("Could not unlock cache. A thread was poisoned")
+                        .remove_lease(&req_mac);
+                }
                 return Err(Status::new(Code::Aborted, "client disconnected"));
             }
 
@@ -324,9 +345,12 @@ pub async fn serve(opts: Opts) -> NetavarkResult<()> {
                 Some(f) => tokio::fs::create_dir_all(f).await?,
             }
             #[cfg(target_os = "freebsd")]
-            if uds_path.exists() {
+            if uds_path.symlink_metadata().is_ok() {
                 if let Err(err) = std::os::unix::net::UnixStream::connect(&uds_path) {
-                    if err.kind() == std::io::ErrorKind::ConnectionRefused {
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    ) {
                         warn!("Removing stale dhcp-proxy socket {}", uds_path.display());
                         let _ = fs::remove_file(&uds_path);
                     }
@@ -503,6 +527,43 @@ async fn process_setup<W: ProxyCacheWriter>(
             let mut service = DhcpV4Service::new(network_config, timeout).await?;
 
             let lease = service.get_lease().await?;
+            #[cfg(target_os = "freebsd")]
+            {
+                let lease_for_setup = lease.clone();
+                let iface_for_setup = container_network_interface.clone();
+                let ns_for_setup = ns_path.clone();
+                let setup_res = tokio::task::spawn_blocking(move || {
+                    ip::setup(
+                        &lease_for_setup,
+                        &iface_for_setup,
+                        &ns_for_setup,
+                        no_default_route,
+                    )
+                })
+                .await
+                .map_err(|e| Status::new(Internal, format!("ip setup task join failed: {e}")))?;
+                if let Err(err) = setup_res {
+                    let _ = service.release_lease().await;
+                    return Err(err.into());
+                }
+                // Abort and remove any prior renewal task for this MAC before
+                // writing the new cache entry so an exiting old task cannot
+                // mistake itself for current and delete the new lease.
+                if let Some(old) = tasks.lock().expect("lock tasks").remove(mac) {
+                    old.1.abort();
+                }
+                let cache_res = cache
+                    .lock()
+                    .expect("Could not unlock cache. A thread was poisoned")
+                    .add_lease(mac, &lease);
+                if let Err(e) = cache_res {
+                    let _ = service.release_lease().await;
+                    return Err(Status::new(
+                        Internal,
+                        format!("Error caching the lease: {e}"),
+                    ));
+                }
+            }
             let service_arc = Arc::new(tokio::sync::Mutex::new(service));
             let service_arc_clone = service_arc.clone();
             #[cfg(not(target_os = "freebsd"))]
@@ -572,22 +633,25 @@ async fn process_setup<W: ProxyCacheWriter>(
         }
     };
 
-    if let Err(e) = cache
-        .lock()
-        .expect("Could not unlock cache. A thread was poisoned")
-        .add_lease(mac, &nv_lease)
+    #[cfg(not(target_os = "freebsd"))]
     {
-        return Err(Status::new(
-            Internal,
-            format!("Error caching the lease: {e}"),
-        ));
-    }
+        if let Err(e) = cache
+            .lock()
+            .expect("Could not unlock cache. A thread was poisoned")
+            .add_lease(mac, &nv_lease)
+        {
+            return Err(Status::new(
+                Internal,
+                format!("Error caching the lease: {e}"),
+            ));
+        }
 
-    ip::setup(
-        &nv_lease,
-        &container_network_interface,
-        &ns_path,
-        no_default_route,
-    )?;
+        ip::setup(
+            &nv_lease,
+            &container_network_interface,
+            &ns_path,
+            no_default_route,
+        )?;
+    }
     Ok(nv_lease)
 }
