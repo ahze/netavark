@@ -6,6 +6,7 @@ use crate::firewall;
 use crate::network::driver::{get_network_driver, DriverInfo, NetworkDriver};
 use crate::network::netlink::Socket;
 use crate::network::netlink_route::{LinkID, NetlinkRoute};
+use crate::network::netns::NetnsExt;
 use crate::network::{self};
 use crate::network::{core_utils, types};
 
@@ -15,7 +16,6 @@ use log::{debug, error, info};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self};
-use std::os::fd::AsFd;
 use std::path::Path;
 
 #[derive(Parser, Debug)]
@@ -61,7 +61,38 @@ impl Setup {
             core_utils::open_netlink_sockets(&self.network_namespace_path)?;
 
         // setup loopback, it should be safe to assume that 1 is the loopback index
+        #[cfg(target_os = "linux")]
         netns.netlink.set_up(LinkID::ID(1))?;
+        // FreeBSD interface indexes are global across vnets, so go by name,
+        // and a new vnet's lo0 has no addresses yet.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let lo = netns.netlink.get_link(LinkID::Name("lo0".to_string()))?;
+            for addr in ["127.0.0.1/8", "::1/128"] {
+                let addr: ipnet::IpNet = addr.parse().expect("loopback address");
+                match netns.netlink.add_addr(lo.header.index, &addr) {
+                    Ok(()) => {}
+                    Err(NetavarkError::Netlink(ref e)) if -e.raw_code() == libc::EEXIST => {}
+                    Err(ref e)
+                        if matches!(addr, ipnet::IpNet::V6(_))
+                            && matches!(
+                                e.unwrap(),
+                                NetavarkError::Netlink(nl)
+                                    if matches!(
+                                        -nl.raw_code(),
+                                        libc::EACCES
+                                            | libc::EAFNOSUPPORT
+                                            | libc::EPROTONOSUPPORT
+                                    )
+                            ) =>
+                    {
+                        debug!("skipping loopback ipv6 address {addr}: {e}");
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            netns.netlink.set_up(LinkID::ID(lo.header.index))?;
+        }
 
         let config_dir = get_config_dir(config_dir, "setup")?;
         let mut drivers = Vec::with_capacity(network_options.network_info.len());
@@ -85,8 +116,8 @@ impl Setup {
                     container_name: &network_options.container_name,
                     container_hostname: &network_options.container_hostname,
                     container_dns_servers: &network_options.dns_servers,
-                    netns_host: hostns.file.as_fd(),
-                    netns_container: Some(netns.file.as_fd()),
+                    netns_host: hostns.file.netns_ref(),
+                    netns_container: Some(netns.file.netns_ref()),
                     netns_path: &self.network_namespace_path,
                     network,
                     per_network_opts,

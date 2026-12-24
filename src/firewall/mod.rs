@@ -3,6 +3,7 @@ use crate::network::internal_types::{
     PortForwardConfig, SetupNetwork, TearDownNetwork, TeardownPortForward,
 };
 use log::{debug, info};
+#[cfg(target_os = "linux")]
 use zbus::Connection;
 
 #[cfg(target_os = "linux")]
@@ -37,6 +38,7 @@ pub trait FirewallDriver {
 }
 
 /// Same as FirewallDriver, just with async setup and teardown methods.
+#[cfg(target_os = "linux")]
 trait AsyncFirewallDriver {
     /// Set up firewall rules for the given network,
     async fn setup_network(&self, network_setup: SetupNetwork) -> NetavarkResult<()>;
@@ -55,6 +57,7 @@ trait AsyncFirewallDriver {
 }
 
 /// Provides sync wrapper for async firewall driver.
+#[cfg(target_os = "linux")]
 impl<T: AsyncFirewallDriver> FirewallDriver for T {
     fn setup_network(&self, network_setup: SetupNetwork) -> NetavarkResult<()> {
         self.runtime()
@@ -173,11 +176,13 @@ pub fn get_supported_firewall_driver(
     }
 }
 
+#[cfg(target_os = "linux")]
 pub struct DbusContext {
     pub runtime: tokio::runtime::Runtime,
     pub conn: Connection,
 }
 
+#[cfg(target_os = "linux")]
 impl DbusContext {
     pub fn system() -> NetavarkResult<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()

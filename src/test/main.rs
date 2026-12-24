@@ -1,17 +1,14 @@
 //! Test program only, unsupported outside of our test suite.
 
 #[cfg(target_os = "linux")]
-use std::{
-    io::Read,
-    os::fd::{AsRawFd, OwnedFd},
+use {
+    netavark::{exec_netns, network::core_utils::join_netns},
+    nix::sys::socket,
+    std::{
+        io::Read,
+        os::fd::{AsRawFd, OwnedFd},
+    },
 };
-
-#[cfg(target_os = "linux")]
-use netavark::exec_netns;
-#[cfg(target_os = "linux")]
-use netavark::network::core_utils::join_netns;
-#[cfg(target_os = "linux")]
-use nix::sys::socket;
 
 #[cfg(not(target_os = "linux"))]
 fn main() {

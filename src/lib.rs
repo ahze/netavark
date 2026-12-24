@@ -3,6 +3,7 @@ extern crate serde;
 extern crate serde_json;
 
 pub mod commands;
+#[cfg(target_os = "linux")]
 pub mod dhcp_proxy;
 pub mod dns;
 pub mod error;
@@ -19,5 +20,6 @@ pub mod netlink {
     //! consumers.
     pub use netlink_packet_core as packet_core;
     pub use netlink_packet_route as packet_route;
+    #[cfg(target_os = "linux")]
     pub use netlink_sys as sys;
 }

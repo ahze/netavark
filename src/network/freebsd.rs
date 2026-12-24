@@ -1,0 +1,334 @@
+//! Interface ioctls for FreeBSD.
+//!
+//! FreeBSD's netlink creates a cloned interface only under its cloner name
+//! (`bridge0`, `epair0a`), cannot rename one, cannot move one into a jail
+//! and does not manage bridge members. Those four operations are ioctls,
+//! the same ones ifconfig(8) uses. Everything else (addresses, routes,
+//! flags, MTU, MAC, dumps) stays on netlink.
+
+use std::ffi::{CStr, CString};
+use std::io;
+use std::mem;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+const IFNAMSIZ: usize = libc::IFNAMSIZ;
+
+// <sys/ioccom.h>
+const IOC_IN: libc::c_ulong = 0x8000_0000;
+const IOC_OUT: libc::c_ulong = 0x4000_0000;
+const IOCPARM_MASK: libc::c_ulong = 0x1fff;
+
+const fn ioc(inout: libc::c_ulong, num: libc::c_ulong, len: usize) -> libc::c_ulong {
+    inout | ((len as libc::c_ulong & IOCPARM_MASK) << 16) | ((b'i' as libc::c_ulong) << 8) | num
+}
+
+// <sys/sockio.h>
+const SIOCSIFNAME: libc::c_ulong = ioc(IOC_IN, 40, mem::size_of::<libc::ifreq>());
+const SIOCSIFDESCR: libc::c_ulong = ioc(IOC_IN, 41, mem::size_of::<libc::ifreq>());
+const SIOCGIFDESCR: libc::c_ulong = ioc(IOC_IN | IOC_OUT, 42, mem::size_of::<libc::ifreq>());
+const SIOCSIFVNET: libc::c_ulong = ioc(IOC_IN | IOC_OUT, 90, mem::size_of::<libc::ifreq>());
+const SIOCIFDESTROY: libc::c_ulong = ioc(IOC_IN, 121, mem::size_of::<libc::ifreq>());
+const SIOCGDRVSPEC: libc::c_ulong = ioc(IOC_IN | IOC_OUT, 123, mem::size_of::<libc::ifdrv>());
+const SIOCSDRVSPEC: libc::c_ulong = ioc(IOC_IN, 123, mem::size_of::<libc::ifdrv>());
+const SIOCIFCREATE2: libc::c_ulong = ioc(IOC_IN | IOC_OUT, 124, mem::size_of::<libc::ifreq>());
+
+// <netinet6/in6_var.h> and <netinet6/nd6.h>
+const SIOCSIFINFO_FLAGS: libc::c_ulong = ioc(IOC_IN | IOC_OUT, 87, mem::size_of::<in6_ndireq>());
+const SIOCGIFINFO_IN6: libc::c_ulong = ioc(IOC_IN | IOC_OUT, 108, mem::size_of::<in6_ndireq>());
+const ND6_IFF_ACCEPT_RTADV: u32 = 0x2;
+const ND6_IFF_NO_DAD: u32 = 0x100;
+
+/// `struct in6_ndireq` (72 bytes): `ifname` followed by `struct nd_ifinfo`
+/// (56 bytes) whose `flags` field sits at byte offset 36.
+#[repr(C)]
+struct in6_ndireq {
+    ifname: [libc::c_char; IFNAMSIZ],
+    ndi_head: [u32; 5],
+    flags: u32,
+    ndi_tail: [u32; 8],
+}
+
+// <net/if_bridgevar.h>
+const BRDGADD: libc::c_ulong = 0;
+const BRDGGIFS: libc::c_ulong = 6;
+
+/// `struct ifbreq`. BRDGADD reads only the member name; the rest of the
+/// 80 bytes are STP and port fields the kernel fills on get requests,
+/// kept as u32 for the C struct's alignment.
+#[repr(C)]
+struct ifbreq {
+    ifbr_ifsname: [libc::c_char; IFNAMSIZ],
+    rest: [u32; 16],
+}
+
+/// `struct ifbifconf`: the member list buffer for BRDGGIFS.
+#[repr(C)]
+struct ifbifconf {
+    ifbic_len: u32,
+    ifbic_buf: *mut ifbreq,
+}
+
+/// The names of a bridge's member interfaces.
+pub fn bridge_members(bridge: &str) -> io::Result<Vec<String>> {
+    let mut drv: libc::ifdrv = unsafe { mem::zeroed() };
+    set_name(&mut drv.ifd_name, bridge)?;
+    drv.ifd_cmd = BRDGGIFS;
+    drv.ifd_len = mem::size_of::<ifbifconf>();
+    // First call with no buffer: the kernel reports the size it needs.
+    let mut conf = ifbifconf {
+        ifbic_len: 0,
+        ifbic_buf: std::ptr::null_mut(),
+    };
+    drv.ifd_data = &mut conf as *mut _ as *mut libc::c_void;
+    ioctl(SIOCGDRVSPEC, &mut drv as *mut _ as *mut libc::c_void)?;
+    let count = conf.ifbic_len as usize / mem::size_of::<ifbreq>();
+    let mut reqs: Vec<ifbreq> = (0..count)
+        .map(|_| ifbreq {
+            ifbr_ifsname: [0; IFNAMSIZ],
+            rest: [0; 16],
+        })
+        .collect();
+    conf.ifbic_buf = reqs.as_mut_ptr();
+    ioctl(SIOCGDRVSPEC, &mut drv as *mut _ as *mut libc::c_void)?;
+    let count = conf.ifbic_len as usize / mem::size_of::<ifbreq>();
+    Ok(reqs
+        .iter()
+        .take(count)
+        .map(|r| name_from(&r.ifbr_ifsname))
+        .collect())
+}
+
+extern "C" {
+    // <sys/linker.h>; not in the libc crate.
+    fn kldload(file: *const libc::c_char) -> libc::c_int;
+}
+
+/// Create an interface from cloner `kind` ("bridge", "epair") and return
+/// the name the kernel gave it. The cloner's module is loaded first if the
+/// kernel does not know it yet, as ifconfig(8) does: a fresh host has no
+/// if_bridge or if_epair, and SIOCIFCREATE2 then fails with EINVAL.
+pub fn create_interface(kind: &str) -> io::Result<String> {
+    let mut req = ifreq(kind)?;
+    match ioctl(SIOCIFCREATE2, &mut req as *mut _ as *mut libc::c_void) {
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+            load_module(&format!("if_{kind}"))?;
+            req = ifreq(kind)?;
+            ioctl(SIOCIFCREATE2, &mut req as *mut _ as *mut libc::c_void)?;
+        }
+        res => res?,
+    }
+    Ok(name_from(&req.ifr_name))
+}
+
+/// Load kernel module `name`; already loaded is success.
+fn load_module(name: &str) -> io::Result<()> {
+    let name = CString::new(name)?;
+    if unsafe { kldload(name.as_ptr()) } == -1 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EEXIST) {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+pub fn destroy_interface(name: &str) -> io::Result<()> {
+    let mut req = ifreq(name)?;
+    ioctl(SIOCIFDESTROY, &mut req as *mut _ as *mut libc::c_void)
+}
+
+pub fn rename_interface(name: &str, new_name: &str) -> io::Result<()> {
+    check_name(new_name)?;
+    let new_name = CString::new(new_name)?;
+    let mut req = ifreq(name)?;
+    req.ifr_ifru.ifru_data = new_name.as_ptr() as *mut libc::c_char;
+    ioctl(SIOCSIFNAME, &mut req as *mut _ as *mut libc::c_void)
+}
+
+/// Set the interface description (`ifconfig <name> description <descr>`).
+pub fn set_description(name: &str, descr: &str) -> io::Result<()> {
+    let descr = CString::new(descr)?;
+    let bytes = descr.as_bytes_with_nul();
+    let mut req = ifreq(name)?;
+    req.ifr_ifru.ifru_buffer = libc::ifreq_buffer {
+        length: bytes.len(),
+        buffer: bytes.as_ptr() as *mut libc::c_void,
+    };
+    ioctl(SIOCSIFDESCR, &mut req as *mut _ as *mut libc::c_void)
+}
+
+/// Read the interface description, returning an empty string when unset.
+pub fn interface_description(name: &str) -> io::Result<String> {
+    let mut buf = vec![0u8; 256];
+    loop {
+        let mut req = ifreq(name)?;
+        req.ifr_ifru.ifru_buffer = libc::ifreq_buffer {
+            length: buf.len(),
+            buffer: buf.as_mut_ptr() as *mut libc::c_void,
+        };
+        match ioctl(SIOCGIFDESCR, &mut req as *mut _ as *mut libc::c_void) {
+            Ok(()) => {}
+            Err(err) if err.raw_os_error() == Some(libc::ENOMSG) => {
+                return Ok(String::new());
+            }
+            Err(err) => return Err(err),
+        }
+        // FreeBSD returns 0 with buffer == NULL and length == needed when
+        // the supplied buffer was too small.
+        let res_buf = unsafe { req.ifr_ifru.ifru_buffer };
+        if res_buf.buffer.is_null() {
+            if res_buf.length > buf.len() {
+                buf.resize(res_buf.length, 0);
+                continue;
+            }
+            return Ok(String::new());
+        }
+        let filled = res_buf.length.min(buf.len());
+        let slice = &buf[..filled];
+        let nul_pos = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        return Ok(String::from_utf8_lossy(&slice[..nul_pos]).into_owned());
+    }
+}
+
+/// Disable IPv6 DAD and Router Advertisements on `name` (`ND6_IFF_NO_DAD`,
+/// clearing `ND6_IFF_ACCEPT_RTADV`) so newly added IPv6 addresses are
+/// immediately usable instead of sitting TENTATIVE.
+pub fn disable_ipv6_dad(name: &str) -> io::Result<()> {
+    let mut req: in6_ndireq = unsafe { mem::zeroed() };
+    set_name(&mut req.ifname, name)?;
+    match ioctl6(SIOCGIFINFO_IN6, &mut req as *mut _ as *mut libc::c_void) {
+        Ok(()) => {}
+        Err(err)
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::EAFNOSUPPORT) | Some(libc::EPROTONOSUPPORT)
+            ) =>
+        {
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    }
+    req.flags = (req.flags | ND6_IFF_NO_DAD) & !ND6_IFF_ACCEPT_RTADV;
+    ioctl6(SIOCSIFINFO_FLAGS, &mut req as *mut _ as *mut libc::c_void)
+}
+
+/// Move an interface into the vnet of jail `jid`. Its addresses are gone
+/// afterwards; its MAC and MTU survive.
+pub fn move_to_jail(name: &str, jid: libc::c_int) -> io::Result<()> {
+    let mut req = ifreq(name)?;
+    req.ifr_ifru.ifru_jid = jid;
+    ioctl(SIOCSIFVNET, &mut req as *mut _ as *mut libc::c_void)
+}
+
+pub fn bridge_add_member(bridge: &str, member: &str) -> io::Result<()> {
+    let mut breq = ifbreq {
+        ifbr_ifsname: [0; IFNAMSIZ],
+        rest: [0; 16],
+    };
+    set_name(&mut breq.ifbr_ifsname, member)?;
+    let mut drv: libc::ifdrv = unsafe { mem::zeroed() };
+    set_name(&mut drv.ifd_name, bridge)?;
+    drv.ifd_cmd = BRDGADD;
+    drv.ifd_len = mem::size_of::<ifbreq>();
+    drv.ifd_data = &mut breq as *mut _ as *mut libc::c_void;
+    ioctl(SIOCSDRVSPEC, &mut drv as *mut _ as *mut libc::c_void)
+}
+
+/// The name of the interface with `index` in the current vnet.
+pub fn interface_name(index: u32) -> io::Result<String> {
+    let mut buf = [0 as libc::c_char; IFNAMSIZ];
+    let res = unsafe { libc::if_indextoname(index, buf.as_mut_ptr()) };
+    if res.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(name_from(&buf))
+}
+
+fn ifreq(name: &str) -> io::Result<libc::ifreq> {
+    let mut req: libc::ifreq = unsafe { mem::zeroed() };
+    set_name(&mut req.ifr_name, name)?;
+    Ok(req)
+}
+
+fn check_name(name: &str) -> io::Result<()> {
+    if name.is_empty() || name.len() >= IFNAMSIZ || name.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("bad interface name {name:?}"),
+        ));
+    }
+    Ok(())
+}
+
+fn set_name(dst: &mut [libc::c_char; IFNAMSIZ], name: &str) -> io::Result<()> {
+    check_name(name)?;
+    for (d, s) in dst.iter_mut().zip(name.bytes()) {
+        *d = s as libc::c_char;
+    }
+    Ok(())
+}
+
+fn name_from(buf: &[libc::c_char; IFNAMSIZ]) -> String {
+    unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn ioctl(request: libc::c_ulong, arg: *mut libc::c_void) -> io::Result<()> {
+    ioctl_family(libc::AF_INET, request, arg)
+}
+
+fn ioctl6(request: libc::c_ulong, arg: *mut libc::c_void) -> io::Result<()> {
+    ioctl_family(libc::AF_INET6, request, arg)
+}
+
+fn ioctl_family(
+    family: libc::c_int,
+    request: libc::c_ulong,
+    arg: *mut libc::c_void,
+) -> io::Result<()> {
+    let fd = unsafe { libc::socket(family, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    if unsafe { libc::ioctl(fd.as_raw_fd(), request, arg) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Values printed by a C program from the system headers.
+    #[test]
+    fn ioctl_numbers_match_the_headers() {
+        assert_eq!(SIOCSIFNAME, 0x8020_6928);
+        assert_eq!(SIOCSIFDESCR, 0x8020_6929);
+        assert_eq!(SIOCGIFDESCR, 0xc020_692a);
+        assert_eq!(SIOCSIFVNET, 0xc020_695a);
+        assert_eq!(SIOCSDRVSPEC, 0x8028_697b);
+        assert_eq!(SIOCGDRVSPEC, 0xc028_697b);
+        assert_eq!(SIOCIFCREATE2, 0xc020_697c);
+        assert_eq!(SIOCIFDESTROY, 0x8020_6979);
+        assert_eq!(SIOCSIFINFO_FLAGS, 0xc048_6957);
+        assert_eq!(SIOCGIFINFO_IN6, 0xc048_696c);
+        assert_eq!(mem::size_of::<ifbreq>(), 80);
+        assert_eq!(mem::align_of::<ifbreq>(), 4);
+        assert_eq!(mem::size_of::<in6_ndireq>(), 72);
+        assert_eq!(mem::offset_of!(in6_ndireq, flags), 36);
+    }
+
+    #[test]
+    fn names_are_checked_before_the_kernel_sees_them() {
+        for bad in ["", "a\0b", "x".repeat(IFNAMSIZ).as_str()] {
+            assert_eq!(
+                check_name(bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert!(check_name("epair0a").is_ok());
+    }
+}

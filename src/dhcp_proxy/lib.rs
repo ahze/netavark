@@ -9,11 +9,8 @@ use g_rpc::netavark_proxy_client::NetavarkProxyClient;
 use hyper_util::rt::TokioIo;
 use log::debug;
 use std::fs::File;
-#[cfg(target_os = "linux")]
 use std::net::AddrParseError;
-#[cfg(target_os = "linux")]
 use std::net::Ipv4Addr;
-#[cfg(target_os = "linux")]
 use std::str::FromStr;
 use tokio::net::UnixStream;
 use tonic::transport::{Channel, Endpoint};
@@ -23,17 +20,11 @@ use tower::service_fn;
 #[allow(clippy::unwrap_used, clippy::double_must_use)]
 pub mod g_rpc {
     include!(concat!(env!("OUT_DIR"), "/netavark_proxy.rs"));
-    #[cfg(target_os = "linux")]
     use crate::dhcp_proxy::lib::VectorConv;
-    #[cfg(target_os = "linux")]
     use crate::dhcp_proxy::types::{CustomErr, ProxyError};
-    #[cfg(target_os = "linux")]
     use mozim::DhcpV4Lease;
-    #[cfg(target_os = "linux")]
     use std::convert::TryFrom;
-    #[cfg(target_os = "linux")]
     use std::net::Ipv4Addr;
-    #[cfg(target_os = "linux")]
     use std::str::FromStr;
 
     impl Lease {
@@ -47,7 +38,6 @@ pub mod g_rpc {
         }
     }
 
-    #[cfg(target_os = "linux")]
     impl From<DhcpV4Lease> for Lease {
         fn from(l: DhcpV4Lease) -> Lease {
             // Since these fields are optional as per mozim. Match them first and then set them
@@ -76,7 +66,6 @@ pub mod g_rpc {
         }
     }
 
-    #[cfg(target_os = "linux")]
     impl TryFrom<Lease> for DhcpV4Lease {
         type Error = ProxyError;
         fn try_from(l: Lease) -> Result<Self, ProxyError> {
@@ -122,7 +111,6 @@ pub mod g_rpc {
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
     fn handle_ip_vectors(ip: Option<Vec<std::net::Ipv4Addr>>) -> Vec<String> {
         let mut ips: Vec<String> = Vec::new();
         if let Some(j) = ip {
@@ -289,12 +277,10 @@ impl NetworkConfig {
     }
 }
 
-#[cfg(target_os = "linux")]
 trait VectorConv {
     fn to_v4_addrs(&self) -> Result<Option<Vec<Ipv4Addr>>, AddrParseError>;
 }
 
-#[cfg(target_os = "linux")]
 impl VectorConv for Vec<String> {
     fn to_v4_addrs(&self) -> Result<Option<Vec<Ipv4Addr>>, AddrParseError> {
         if self.is_empty() {

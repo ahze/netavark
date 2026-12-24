@@ -1,0 +1,60 @@
+name: FreeBSD
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  freebsd:
+    name: FreeBSD
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Lima
+        uses: lima-vm/lima-actions/setup@v1
+        id: lima
+      - name: Cache Lima VM images
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/lima
+          key: lima-freebsd-15-${{ steps.lima.outputs.version }}
+      - name: Start FreeBSD VM
+        run: |
+          sudo apt-get install -qqy --no-install-recommends xorriso
+          start_vm() {
+            limactl start --plain --yes --timeout=3m --name=freebsd --cpus=4 --memory=8 --disk=20 template:freebsd-15
+          }
+          if ! start_vm; then
+            echo "::warning::First FreeBSD Lima boot timed out; dumping serial log and retrying once"
+            tail -n 100 ~/.lima/freebsd/serial*.log ~/.lima/freebsd/ha.stderr.log || true
+            limactl delete -f freebsd || true
+            start_vm
+          fi
+      - name: Dump Lima logs on failure
+        if: failure()
+        run: |
+          tail -n 200 ~/.lima/freebsd/serial*.log ~/.lima/freebsd/ha.stderr.log || true
+          sudo dmesg | tail -n 50 || true
+      - name: Copy repository into VM
+        run: |
+          tar czf - --exclude=.git . | ssh lima-freebsd 'mkdir -p /tmp/netavark && tar xzf - -C /tmp/netavark'
+      - name: Install dependencies
+        run: |
+          ssh lima-freebsd 'sudo env ASSUME_ALWAYS_YES=yes pkg install -y rust protobuf'
+      - name: Clippy and unit tests
+        run: |
+          ssh lima-freebsd 'sh -eux' <<'EOF'
+          cd /tmp/netavark
+          export CARGO_TERM_COLOR=always
+          rustc --version
+          cargo clippy -p netavark -- -D warnings
+          cargo check --all-targets
+          cargo test
+          EOF

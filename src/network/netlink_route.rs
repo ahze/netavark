@@ -1,8 +1,11 @@
-use std::{
-    net::{Ipv4Addr, Ipv6Addr},
-    os::fd::{AsFd, AsRawFd, BorrowedFd},
-};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
+#[cfg(target_os = "freebsd")]
+use super::freebsd;
+use super::netlink_socket::NETLINK_ROUTE;
+use super::netns::NetnsRef;
+#[cfg(not(target_os = "linux"))]
+use crate::wrap;
 use crate::{
     error::{NetavarkError, NetavarkResult},
     network::{
@@ -12,16 +15,31 @@ use crate::{
 };
 use log::info;
 use netlink_packet_core::{NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL};
+#[cfg(target_os = "linux")]
+use netlink_packet_route::link::{AfSpecBridge, BridgeVlanInfo};
 use netlink_packet_route::{
     address::AddressMessage,
     link::{
-        AfSpecBridge, BridgeVlanInfo, BridgeVlanInfoFlags, InfoBridge, InfoData, InfoKind,
-        LinkAttribute, LinkFlags, LinkInfo, LinkMessage,
+        BridgeVlanInfoFlags, InfoBridge, InfoData, InfoKind, LinkAttribute, LinkFlags, LinkInfo,
+        LinkMessage,
     },
     route::{RouteAddress, RouteMessage, RouteProtocol, RouteScope, RouteType},
     AddressFamily, RouteNetlinkMessage,
 };
-use netlink_sys::protocols::NETLINK_ROUTE;
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsFd, AsRawFd};
+
+// Route table ids. Linux keeps its routes in the main table (254). On FreeBSD
+// a table is a FIB: the default FIB is 0 and the kernel takes the FIB from
+// the RTA_TABLE attribute, so the u8 header slot is 0 for main and unspec.
+#[cfg(target_os = "linux")]
+const RT_TABLE_MAIN: u8 = libc::RT_TABLE_MAIN;
+#[cfg(target_os = "linux")]
+const RT_TABLE_UNSPEC: u8 = libc::RT_TABLE_UNSPEC;
+#[cfg(target_os = "freebsd")]
+const RT_TABLE_MAIN: u8 = 0;
+#[cfg(target_os = "freebsd")]
+const RT_TABLE_UNSPEC: u8 = 0;
 
 #[derive(Clone)]
 pub struct CreateLinkOptions<'fd> {
@@ -32,7 +50,7 @@ pub struct CreateLinkOptions<'fd> {
     pub primary_index: u32,
     pub link: u32,
     pub mac: Vec<u8>,
-    pub netns: Option<BorrowedFd<'fd>>,
+    pub netns: Option<NetnsRef<'fd>>,
 }
 
 pub enum LinkID {
@@ -116,6 +134,7 @@ impl Socket<NetlinkRoute> {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub fn create_link(&mut self, options: CreateLinkOptions) -> NetavarkResult<()> {
         let mut msg = LinkMessage::default();
         parse_create_link_options(&mut msg, options);
@@ -128,11 +147,71 @@ impl Socket<NetlinkRoute> {
         Ok(())
     }
 
+    /// FreeBSD's netlink creates clones only under the cloner's own name
+    /// and cannot rename, so a bridge is created and renamed by ioctl.
+    /// Veth pairs are epairs and are built by the bridge driver.
+    #[cfg(not(target_os = "linux"))]
+    pub fn create_link(&mut self, options: CreateLinkOptions) -> NetavarkResult<()> {
+        if options.netns.is_some() {
+            return Err(NetavarkError::msg(
+                "creating a link inside a jail is not supported on FreeBSD",
+            ));
+        }
+        match options.kind {
+            InfoKind::Bridge => {
+                let created = wrap!(freebsd::create_interface("bridge"), "create bridge")?;
+                if let Err(e) = freebsd::rename_interface(&created, &options.name) {
+                    let _ = freebsd::destroy_interface(&created);
+                    return Err(NetavarkError::wrap(
+                        format!("rename {created} to {}", options.name),
+                        e.into(),
+                    ));
+                }
+                if options.mtu != 0 {
+                    self.set_mtu(LinkID::Name(options.name), options.mtu)?;
+                }
+                Ok(())
+            }
+            kind => Err(NetavarkError::msg(format!(
+                "creating {kind:?} links is not supported on FreeBSD"
+            ))),
+        }
+    }
+
+    /// Modify a link. Linux has RTM_SETLINK for that; FreeBSD only handles
+    /// RTM_NEWLINK, which modifies unless NLM_F_CREATE is set.
+    #[cfg(target_os = "linux")]
+    fn set_link(
+        &mut self,
+        msg: LinkMessage,
+        flags: u16,
+    ) -> NetavarkResult<Vec<RouteNetlinkMessage>> {
+        self.make_netlink_request(RouteNetlinkMessage::SetLink(msg), flags)
+    }
+
+    /// FreeBSD also reads an empty change mask as "apply every flag", which
+    /// would take the interface down on an MTU or MAC change, so a message
+    /// that does not touch flags names one we never change.
+    #[cfg(not(target_os = "linux"))]
+    fn set_link(
+        &mut self,
+        mut msg: LinkMessage,
+        flags: u16,
+    ) -> NetavarkResult<Vec<RouteNetlinkMessage>> {
+        if msg.header.change_mask.is_empty() {
+            msg.header.change_mask = LinkFlags::Debug;
+        }
+        self.make_netlink_request(
+            RouteNetlinkMessage::NewLink(msg),
+            flags & !(NLM_F_CREATE | NLM_F_EXCL),
+        )
+    }
+
     pub fn set_link_name(&mut self, id: u32, name: String) -> NetavarkResult<()> {
         let mut msg = LinkMessage::default();
         msg.header.index = id;
         msg.attributes.push(LinkAttribute::IfName(name));
-        let result = self.make_netlink_request(RouteNetlinkMessage::SetLink(msg), NLM_F_ACK)?;
+        let result = self.set_link(msg, NLM_F_ACK)?;
         expect_netlink_result!(result, 0);
 
         Ok(())
@@ -140,6 +219,13 @@ impl Socket<NetlinkRoute> {
 
     pub fn del_link(&mut self, id: LinkID) -> NetavarkResult<()> {
         let mut msg = LinkMessage::default();
+
+        // FreeBSD's RTM_DELLINK goes by index only.
+        #[cfg(not(target_os = "linux"))]
+        let id = match id {
+            LinkID::Name(name) => LinkID::ID(self.get_link(LinkID::Name(name))?.header.index),
+            id => id,
+        };
 
         match id {
             LinkID::ID(id) => msg.header.index = id,
@@ -156,20 +242,32 @@ impl Socket<NetlinkRoute> {
         msg.header.index = link_id;
         msg.attributes.push(LinkAttribute::NetNsPid(pid));
 
-        let result = self.make_netlink_request(RouteNetlinkMessage::SetLink(msg), NLM_F_ACK)?;
+        let result = self.set_link(msg, NLM_F_ACK)?;
         expect_netlink_result!(result, 0);
         Ok(())
     }
 
-    pub fn set_link_ns<Fd: AsFd>(&mut self, link_id: u32, netns: Fd) -> NetavarkResult<()> {
+    #[cfg(target_os = "linux")]
+    pub fn set_link_ns(&mut self, link_id: u32, netns: NetnsRef<'_>) -> NetavarkResult<()> {
         let mut msg = LinkMessage::default();
         msg.header.index = link_id;
         msg.attributes
             .push(LinkAttribute::NetNsFd(netns.as_fd().as_raw_fd()));
 
-        let result = self.make_netlink_request(RouteNetlinkMessage::SetLink(msg), NLM_F_ACK)?;
+        let result = self.set_link(msg, NLM_F_ACK)?;
         expect_netlink_result!(result, 0);
         Ok(())
+    }
+
+    /// Moving a link into a jail is an ioctl on FreeBSD (SIOCSIFVNET), not
+    /// a netlink attribute. The link loses its addresses on the way.
+    #[cfg(not(target_os = "linux"))]
+    pub fn set_link_ns(&mut self, link_id: u32, netns: NetnsRef<'_>) -> NetavarkResult<()> {
+        let name = wrap!(freebsd::interface_name(link_id), "interface name")?;
+        wrap!(
+            freebsd::move_to_jail(&name, netns.jid()),
+            format!("move {name} into jail")
+        )
     }
 
     /// set the vlan_filtering attribute on a bridge
@@ -192,6 +290,7 @@ impl Socket<NetlinkRoute> {
 
     /// set the vlan id for an interface which is attached to the bridge with vlan_filtering
     /// Performs the equivalent of "bridge vlan add dev test vid <num> [flags]"
+    #[cfg(target_os = "linux")]
     pub fn set_vlan_id(
         &mut self,
         link_id: u32,
@@ -209,9 +308,22 @@ impl Socket<NetlinkRoute> {
                 BridgeVlanInfo { flags, vid },
             )]));
 
-        let result = self.make_netlink_request(RouteNetlinkMessage::SetLink(msg), NLM_F_ACK)?;
+        let result = self.set_link(msg, NLM_F_ACK)?;
         expect_netlink_result!(result, 0);
         Ok(())
+    }
+
+    /// FreeBSD bridges have no netlink interface for vlan filtering.
+    #[cfg(not(target_os = "linux"))]
+    pub fn set_vlan_id(
+        &mut self,
+        _link_id: u32,
+        _vid: u16,
+        _flags: BridgeVlanInfoFlags,
+    ) -> NetavarkResult<()> {
+        Err(NetavarkError::msg(
+            "bridge vlan filtering is not supported on this platform",
+        ))
     }
 
     fn create_addr_msg(link_id: u32, addr: &ipnet::IpNet) -> AddressMessage {
@@ -228,6 +340,18 @@ impl Socket<NetlinkRoute> {
             }
             ipnet::IpNet::V6(_) => {
                 msg.header.family = AddressFamily::Inet6;
+                // FreeBSD takes the lifetimes from IFA_CACHEINFO and uses 0
+                // without it, which makes the address deprecated and expire
+                // at once. Linux defaults to forever.
+                #[cfg(target_os = "freebsd")]
+                {
+                    let mut forever = netlink_packet_route::address::CacheInfo::default();
+                    forever.ifa_preferred = u32::MAX;
+                    forever.ifa_valid = u32::MAX;
+                    msg.attributes.push(
+                        netlink_packet_route::address::AddressAttribute::CacheInfo(forever),
+                    );
+                }
             }
         };
 
@@ -276,7 +400,7 @@ impl Socket<NetlinkRoute> {
     fn create_route_msg(route: &Route) -> RouteMessage {
         let mut msg = RouteMessage::default();
 
-        msg.header.table = libc::RT_TABLE_MAIN;
+        msg.header.table = RT_TABLE_MAIN;
         msg.header.protocol = RouteProtocol::Static;
         msg.header.scope = RouteScope::Universe;
 
@@ -323,6 +447,23 @@ impl Socket<NetlinkRoute> {
         if let Some(gw) = gateway {
             msg.attributes
                 .push(netlink_packet_route::route::RouteAttribute::Gateway(gw));
+            // FreeBSD batches gateway routes into its lookup tables every
+            // 50 ms unless they are static (NL_RTA_RTFLAGS, RTF_STATIC);
+            // without the flag the container's default route is unusable
+            // for that long and its first packet fails with "Network is
+            // unreachable".
+            #[cfg(target_os = "freebsd")]
+            {
+                const NL_RTA_RTFLAGS: u16 = 14;
+                const RTF_STATIC: u32 = 0x800;
+                msg.attributes
+                    .push(netlink_packet_route::route::RouteAttribute::Other(
+                        netlink_packet_core::DefaultNla::new(
+                            NL_RTA_RTFLAGS,
+                            RTF_STATIC.to_ne_bytes().to_vec(),
+                        ),
+                    ));
+            }
         }
 
         msg.attributes
@@ -357,7 +498,7 @@ impl Socket<NetlinkRoute> {
     pub fn dump_routes(&mut self, table: Option<u32>) -> NetavarkResult<Vec<RouteMessage>> {
         let mut msg: RouteMessage = RouteMessage::default();
 
-        msg.header.table = libc::RT_TABLE_UNSPEC;
+        msg.header.table = RT_TABLE_UNSPEC;
         msg.header.protocol = RouteProtocol::Unspec;
         msg.header.scope = RouteScope::Universe;
         msg.header.kind = RouteType::Unicast;
@@ -365,7 +506,7 @@ impl Socket<NetlinkRoute> {
         msg.attributes
             .push(netlink_packet_route::route::RouteAttribute::Table(
                 // default to the main table instead of dumping all tables
-                table.unwrap_or(libc::RT_TABLE_MAIN.into()),
+                table.unwrap_or(RT_TABLE_MAIN.into()),
             ));
 
         let results = self.make_netlink_request(RouteNetlinkMessage::GetRoute(msg), NLM_F_DUMP)?;
@@ -452,10 +593,22 @@ impl Socket<NetlinkRoute> {
         msg.header.flags = LinkFlags::Up;
         msg.header.change_mask = LinkFlags::Up;
 
-        let result = self.make_netlink_request(
-            RouteNetlinkMessage::SetLink(msg),
-            NLM_F_ACK | NLM_F_EXCL | NLM_F_CREATE,
-        )?;
+        let result = self.set_link(msg, NLM_F_ACK | NLM_F_EXCL | NLM_F_CREATE)?;
+        expect_netlink_result!(result, 0);
+
+        Ok(())
+    }
+
+    pub fn set_mtu(&mut self, id: LinkID, mtu: u32) -> NetavarkResult<()> {
+        let mut msg = LinkMessage::default();
+
+        match id {
+            LinkID::ID(id) => msg.header.index = id,
+            LinkID::Name(name) => msg.attributes.push(LinkAttribute::IfName(name)),
+        }
+        msg.attributes.push(LinkAttribute::Mtu(mtu));
+
+        let result = self.set_link(msg, NLM_F_ACK)?;
         expect_netlink_result!(result, 0);
 
         Ok(())
@@ -471,7 +624,7 @@ impl Socket<NetlinkRoute> {
 
         msg.attributes.push(LinkAttribute::Address(mac));
 
-        let result = self.make_netlink_request(RouteNetlinkMessage::SetLink(msg), NLM_F_ACK)?;
+        let result = self.set_link(msg, NLM_F_ACK)?;
         expect_netlink_result!(result, 0);
 
         Ok(())
@@ -528,6 +681,7 @@ pub fn parse_create_link_options(msg: &mut LinkMessage, options: CreateLinkOptio
     }
 
     // add netnsfd
+    #[cfg(target_os = "linux")]
     if let Some(netns) = options.netns {
         msg.attributes
             .push(LinkAttribute::NetNsFd(netns.as_raw_fd()));

@@ -9,7 +9,8 @@ use netlink_packet_core::{
     NetlinkBuffer, NetlinkDeserializable, NetlinkHeader, NetlinkMessage, NetlinkPayload,
     NetlinkSerializable, NLMSG_DONE, NLMSG_ERROR, NLM_F_DUMP, NLM_F_REQUEST,
 };
-use netlink_sys::SocketAddr;
+
+use super::netlink_socket::{Socket as RawSocket, SocketAddr};
 
 pub trait NetlinkFamily {
     const PROTOCOL: isize;
@@ -19,7 +20,7 @@ pub trait NetlinkFamily {
 const NLMSG_GOODSIZE: usize = 8192;
 
 pub struct Socket<P: NetlinkFamily> {
-    socket: netlink_sys::Socket,
+    socket: RawSocket,
     sequence_number: u32,
     ///  buffer size for reading netlink messages, see NLMSG_GOODSIZE in the kernel
     buffer: [u8; NLMSG_GOODSIZE],
@@ -64,9 +65,17 @@ where
     P: NetlinkFamily,
 {
     pub fn new() -> NetavarkResult<Socket<P>> {
-        let mut socket = wrap!(netlink_sys::Socket::new(P::PROTOCOL), "open")?;
+        Self::from_raw(wrap!(RawSocket::new(P::PROTOCOL), "open")?)
+    }
+
+    /// Finish setting up a socket that was opened elsewhere, for example
+    /// inside a FreeBSD jail.
+    pub(crate) fn from_raw(mut socket: RawSocket) -> NetavarkResult<Socket<P>> {
         let addr = &SocketAddr::new(0, 0);
-        // Needs to be enabled for dump filtering to work
+        // Needs to be enabled for dump filtering to work. FreeBSD filters
+        // dumps without it, and its strict mode also rejects the header
+        // flags a link modification carries, so it stays off there.
+        #[cfg(target_os = "linux")]
         socket.set_netlink_get_strict_chk(true)?;
         wrap!(socket.bind(addr), "bind")?;
         wrap!(socket.connect(addr), "connect")?;
@@ -157,6 +166,7 @@ where
                 match rx_packet.payload {
                     NetlinkPayload::Done(_) => return Ok(result),
                     NetlinkPayload::Error(e) => {
+                        let e = normalize_errno(e);
                         if e.code.is_some() {
                             return Err(e.into());
                         }
@@ -242,6 +252,21 @@ where
 /// Scan a buffer of netlink message headers for the end of a dump
 /// (NLMSG_DONE or NLMSG_ERROR). Returns true if found, false if the
 /// buffer ran out first and the caller needs to read more.
+/// Linux reports a netlink error as a negative errno; FreeBSD sends it
+/// positive. Callers compare against the Linux convention.
+#[cfg(target_os = "linux")]
+fn normalize_errno(e: netlink_packet_core::ErrorMessage) -> netlink_packet_core::ErrorMessage {
+    e
+}
+
+#[cfg(not(target_os = "linux"))]
+fn normalize_errno(mut e: netlink_packet_core::ErrorMessage) -> netlink_packet_core::ErrorMessage {
+    if let Some(code) = e.code {
+        e.code = std::num::NonZeroI32::new(-code.get().abs());
+    }
+    e
+}
+
 fn scan_for_dump_end(mut buffer: &[u8]) -> NetavarkResult<bool> {
     while !buffer.is_empty() {
         let hdr = NetlinkBuffer::new_checked(buffer).map_err(|e| {

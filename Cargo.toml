@@ -40,14 +40,12 @@ log = "0.4.30"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.146"
 zbus = { version = "6.0.0" }
-nix = { version = "0.32.0", features = ["net", "sched", "signal", "socket", "user"] }
+nix = { version = "0.32.0", features = ["net", "sched", "signal", "socket", "uio", "user"] }
 rand = "0.10.5"
 sha2 = "0.11.3"
 base16ct = "1.0.0"
 netlink-packet-route = "0.34.0"
-netlink-packet-netfilter = "0.4.0"
 netlink-packet-core = "0.9.0"
-netlink-sys = "0.9.0"
 nftables = "0.6.3"
 fs2 = "0.4.3"
 tokio = { version = "1.54.2", features = ["rt", "rt-multi-thread", "signal", "fs", "time"] }
@@ -67,6 +65,9 @@ chrono = { version = "0.4.46", features = ["serde"] }
 # The DHCP proxy's client library needs Linux raw packet sockets.
 [target.'cfg(target_os = "linux")'.dependencies]
 mozim = { version = "0.3.4", default-features = false }
+netlink-packet-netfilter = "0.4.0"
+# The libc crate has no FreeBSD netlink definitions; see network/netlink_socket.rs.
+netlink-sys = "0.9.0"
 
 [build-dependencies]
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }

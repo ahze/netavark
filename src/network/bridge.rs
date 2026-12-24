@@ -2,31 +2,39 @@ use std::{
     collections::HashMap,
     fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    os::fd::BorrowedFd,
 };
 
+use crate::dns::aardvark::SafeString;
 use crate::network::core_utils::get_default_route_interface;
+#[cfg(target_os = "linux")]
+use crate::network::core_utils::is_using_systemd;
 use crate::network::dhcp::{dhcp_teardown, get_dhcp_lease};
 use crate::network::netlink::Socket;
-use crate::network::netlink_route::{
-    parse_create_link_options, CreateLinkOptions, LinkID, NetlinkRoute,
-};
+#[cfg(target_os = "linux")]
+use crate::network::netlink_route::parse_create_link_options;
+use crate::network::netlink_route::{CreateLinkOptions, LinkID, NetlinkRoute};
+#[cfg(not(target_os = "linux"))]
+use crate::wrap;
 use crate::{
     dns::aardvark::AardvarkEntry,
     error::{ErrorWrap, NetavarkError, NetavarkErrorList, NetavarkResult},
-    exec_netns,
     firewall::{
         state::{remove_fw_config, write_fw_config},
         MAX_HASH_SIZE,
     },
-    network::{constants, sysctl::disable_ipv6_autoconf, types},
+    network::{constants, types},
 };
-use crate::{dns::aardvark::SafeString, network::netlink_netfilter::flush_udp_conntrack};
+#[cfg(target_os = "linux")]
+use crate::{
+    exec_netns,
+    network::{netlink_netfilter::flush_udp_conntrack, sysctl::disable_ipv6_autoconf},
+};
 use ipnet::IpNet;
 use log::{debug, error};
+#[cfg(target_os = "linux")]
+use netlink_packet_route::link::{BridgeVlanInfoFlags, InfoVeth};
 use netlink_packet_route::link::{
-    BridgeVlanInfoFlags, InfoBridge, InfoData, InfoKind, InfoVeth, LinkAttribute, LinkInfo,
-    LinkMessage,
+    InfoBridge, InfoData, InfoKind, LinkAttribute, LinkInfo, LinkMessage,
 };
 use netlink_packet_route::AddressFamily;
 use netlink_packet_route::{
@@ -41,7 +49,7 @@ use super::{
         OPTION_MODE, OPTION_MTU, OPTION_NO_DEFAULT_ROUTE, OPTION_OUTBOUND_ADDR4,
         OPTION_OUTBOUND_ADDR6, OPTION_VLAN, OPTION_VRF, VALID_BRIDGE_OPTS,
     },
-    core_utils::{self, get_ipam_addresses, is_using_systemd, join_netns, parse_option, CoreUtils},
+    core_utils::{self, get_ipam_addresses, parse_option, CoreUtils},
     driver::{self, DriverInfo},
     internal_types::{
         IPAMAddresses, IsolateOption, PortForwardConfig, SetupNetwork, TearDownNetwork,
@@ -50,6 +58,9 @@ use super::{
     sysctl,
     types::StatusBlock,
 };
+#[cfg(target_os = "linux")]
+use crate::network::core_utils::join_netns;
+use crate::network::netns::NetnsRef;
 
 const NO_BRIDGE_NAME_ERROR: &str = "no bridge interface name given";
 
@@ -133,6 +144,12 @@ impl driver::NetworkDriver for Bridge<'_> {
         let no_default_route: bool = opts.no_default_route.unwrap_or(false);
         let vrf: Option<String> = opts.vrf.clone();
         let vlan: Option<u16> = opts.vlan;
+        #[cfg(not(target_os = "linux"))]
+        if vlan.is_some() {
+            return Err(NetavarkError::msg(
+                "the vlan option is not supported on this platform",
+            ));
+        }
 
         let host_interface_name = parse_option(
             &self.info.per_network_opts.options,
@@ -217,8 +234,63 @@ impl driver::NetworkDriver for Bridge<'_> {
             self.info
                 .netns_container
                 .ok_or_else(|| NetavarkError::msg("netns_container required for setup"))?,
+            self.info.container_id,
         )?;
 
+        match self.finish_setup(
+            host_sock,
+            data,
+            container_veth_mac,
+            sysctl_writer,
+            bridge_index,
+        ) {
+            Ok(res) => Ok(res),
+            Err(err) => {
+                // Bridge::setup can fail after create_interfaces created the
+                // veth/epair (and possibly a managed bridge), and Setup::exec
+                // only tears down drivers 0..i-1. Clean up this driver's own
+                // interfaces and bridge state before returning the error.
+                let mut rollback_errs = NetavarkErrorList::new();
+                self.netns_teardown(netns_sock, &mut rollback_errs);
+                self.host_teardown(host_sock, &mut rollback_errs);
+                if !rollback_errs.is_empty() {
+                    debug!("errors rolling back failed bridge setup: {rollback_errs:?}");
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn teardown(
+        &self,
+        netlink_sockets: (&mut Socket<NetlinkRoute>, Option<&mut Socket<NetlinkRoute>>),
+    ) -> NetavarkResult<()> {
+        let (host_sock, netns_sock) = netlink_sockets;
+
+        let mut error_list = NetavarkErrorList::new();
+
+        if let Some(netns_sock) = netns_sock {
+            self.netns_teardown(netns_sock, &mut error_list);
+        }
+        self.host_teardown(host_sock, &mut error_list);
+
+        if !error_list.is_empty() {
+            return Err(NetavarkError::List(error_list));
+        }
+
+        Ok(())
+    }
+}
+
+impl<'a> Bridge<'a> {
+    fn finish_setup(
+        &'a self,
+        host_sock: &mut Socket<NetlinkRoute>,
+        data: &InternalData,
+        container_veth_mac: String,
+        sysctl_writer: Option<sysctl::SysctlDWriter<'static, String, String>>,
+        bridge_index: u32,
+    ) -> NetavarkResult<(StatusBlock, Option<AardvarkEntry<'a>>)> {
         //  StatusBlock response
         let mut response = types::StatusBlock {
             dns_server_ips: Some(Vec::<IpAddr>::new()),
@@ -374,26 +446,6 @@ impl driver::NetworkDriver for Bridge<'_> {
 
         Ok((response, aardvark_entry))
     }
-
-    fn teardown(
-        &self,
-        netlink_sockets: (&mut Socket<NetlinkRoute>, Option<&mut Socket<NetlinkRoute>>),
-    ) -> NetavarkResult<()> {
-        let (host_sock, netns_sock) = netlink_sockets;
-
-        let mut error_list = NetavarkErrorList::new();
-
-        if let Some(netns_sock) = netns_sock {
-            self.netns_teardown(netns_sock, &mut error_list);
-        }
-        self.host_teardown(host_sock, &mut error_list);
-
-        if !error_list.is_empty() {
-            return Err(NetavarkError::List(error_list));
-        }
-
-        Ok(())
-    }
 }
 
 fn get_interface_name(name: Option<String>) -> NetavarkResult<String> {
@@ -414,7 +466,6 @@ impl<'a> Bridge<'a> {
     fn netns_teardown(&self, netns: &mut Socket<NetlinkRoute>, error_list: &mut NetavarkErrorList) {
         if let Err(err) = dhcp_teardown(&self.info, netns) {
             error_list.push(err);
-            return;
         }
 
         match core_utils::create_route_list(&self.info.network.routes) {
@@ -467,11 +518,21 @@ impl<'a> Bridge<'a> {
         {
             Ok(br) => {
                 bridge_index = Some(br.header.index);
-                match host
+                #[cfg(not(target_os = "linux"))]
+                self.destroy_orphaned_epairs(&bridge_name, error_list);
+                #[cfg(target_os = "linux")]
+                let empty = host
                     .dump_links(&mut vec![LinkAttribute::Controller(br.header.index)])
                     .wrap("failed to get connected bridge interfaces")
-                {
-                    Ok(links) => links.is_empty() && matches!(mode, BridgeMode::Managed),
+                    .map(|links| links.is_empty());
+                #[cfg(not(target_os = "linux"))]
+                let empty = wrap!(
+                    crate::network::freebsd::bridge_members(&bridge_name),
+                    "failed to get connected bridge interfaces"
+                )
+                .map(|members| members.is_empty());
+                match empty {
+                    Ok(empty) => empty && matches!(mode, BridgeMode::Managed),
                     Err(err) => {
                         error_list.push(err);
                         false
@@ -594,6 +655,58 @@ impl<'a> Bridge<'a> {
         Ok((sn, spf))
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn destroy_orphaned_epairs(&self, bridge_name: &str, error_list: &mut NetavarkErrorList) {
+        if self.info.container_id.is_empty() {
+            return;
+        }
+        let target_descr = epair_description(
+            self.info.container_id,
+            &self.info.per_network_opts.interface_name,
+        );
+        let host_ifname = match parse_option::<String>(
+            &self.info.per_network_opts.options,
+            OPTION_HOST_INTERFACE_NAME,
+        ) {
+            Ok(name) => name,
+            Err(err) => {
+                error_list.push(err);
+                None
+            }
+        };
+        let members = match crate::network::freebsd::bridge_members(bridge_name) {
+            Ok(members) => members,
+            Err(err) => {
+                error_list.push(NetavarkError::wrap(
+                    format!("list bridge {bridge_name} members"),
+                    err.into(),
+                ));
+                return;
+            }
+        };
+        for member in members {
+            let descr_match = crate::network::freebsd::interface_description(&member)
+                .map(|descr| descr == target_descr)
+                .unwrap_or(false);
+            let name_match = host_ifname.as_deref() == Some(member.as_str());
+            if !descr_match && !name_match {
+                continue;
+            }
+            debug!(
+                "destroying orphaned host epair {member} for container {}",
+                self.info.container_id
+            );
+            if let Err(err) = crate::network::freebsd::destroy_interface(&member) {
+                if !matches!(err.raw_os_error(), Some(libc::ENXIO) | Some(libc::ENOENT)) {
+                    error_list.push(NetavarkError::wrap(
+                        format!("destroy orphaned host epair {member}"),
+                        err.into(),
+                    ));
+                }
+            }
+        }
+    }
+
     fn setup_firewall(&self, data: &InternalData) -> NetavarkResult<()> {
         let (sn, spf) = self.get_firewall_conf(
             &data.ipam.container_addresses,
@@ -617,12 +730,16 @@ impl<'a> Bridge<'a> {
 
         self.info.firewall.setup_network(sn)?;
 
+        #[cfg(target_os = "linux")]
         let port_mappings = spf.port_mappings;
+        #[cfg(target_os = "linux")]
         let container_ip_v4 = spf.container_ip_v4;
+        #[cfg(target_os = "linux")]
         let container_ip_v6 = spf.container_ip_v6;
 
         self.info.firewall.setup_port_forward(spf)?;
 
+        #[cfg(target_os = "linux")]
         if let Some(port_mappings) = port_mappings {
             // Flush stale UDP conntrack entries to prevent dropped packets.
             // See the function's doc comment for more details.
@@ -725,12 +842,16 @@ impl<'a> Bridge<'a> {
             complete_teardown,
         };
 
+        #[cfg(target_os = "linux")]
         let port_mappings = tpf.config.port_mappings;
+        #[cfg(target_os = "linux")]
         let container_ip_v4 = tpf.config.container_ip_v4;
+        #[cfg(target_os = "linux")]
         let container_ip_v6 = tpf.config.container_ip_v6;
 
         self.info.firewall.teardown_port_forward(tpf)?;
 
+        #[cfg(target_os = "linux")]
         if let Some(port_mappings) = port_mappings {
             // Flush stale UDP conntrack entries to prevent dropped packets.
             // See the function's doc comment for more details.
@@ -742,20 +863,25 @@ impl<'a> Bridge<'a> {
 }
 
 // sysctl forward
+#[cfg(target_os = "linux")]
 const IPV4_FORWARD: &str = "net/ipv4/ip_forward";
+#[cfg(target_os = "linux")]
 const IPV6_FORWARD: &str = "net/ipv6/conf/all/forwarding";
 
 /// returns the container veth mac address
+#[allow(clippy::too_many_arguments)]
 fn create_interfaces(
     host: &mut Socket<NetlinkRoute>,
     netns: &mut Socket<NetlinkRoute>,
     data: &InternalData,
     internal: bool,
     rootless: bool,
-    hostns_fd: BorrowedFd<'_>,
-    netns_fd: BorrowedFd<'_>,
+    hostns_fd: NetnsRef<'_>,
+    netns_fd: NetnsRef<'_>,
+    container_id: &str,
 ) -> NetavarkResult<CreateInterfacesResult> {
     let mut sysctl_writer = None;
+    let mut created_bridge = false;
     let (bridge_index, mtu, mac) = match host
         .get_link(LinkID::Name(data.bridge_interface_name.to_string()))
     {
@@ -791,6 +917,7 @@ fn create_interfaces(
                 // https://issues.redhat.com/browse/RHEL-89477
                 // This writer is used to generate a matching sysctl.d config file for our values so
                 // systemd-sysctl is aware of them.
+                #[cfg(target_os = "linux")]
                 let path = if is_using_systemd() && !rootless {
                     let _ = fs::create_dir("/run/sysctl.d");
                     Some(sysctl::get_bridge_sysctl_d_path(
@@ -800,9 +927,11 @@ fn create_interfaces(
                     None
                 };
 
+                #[cfg(target_os = "linux")]
                 let mut sysctls = Vec::with_capacity(6);
 
                 // if internal block routing on the bridge otherwise enable routing globally
+                #[cfg(target_os = "linux")]
                 if internal {
                     sysctls.push((
                         format!("net/ipv4/conf/{}/forwarding", data.bridge_interface_name),
@@ -828,6 +957,7 @@ fn create_interfaces(
                     ));
                 }
 
+                #[cfg(target_os = "linux")]
                 if data.ipam.ipv6_enabled {
                     // Disable duplicate address detection if ipv6 enabled
                     // Do not accept Router Advertisements if ipv6 is enabled
@@ -844,9 +974,19 @@ fn create_interfaces(
                 // may be routed over a different interface on the reverse path.
                 // As documented for the sysctl for complicated or asymmetric routing loose mode (2)
                 // is recommended.
+                #[cfg(target_os = "linux")]
                 let br_rp_filter =
                     format!("net/ipv4/conf/{}/rp_filter", data.bridge_interface_name);
+                #[cfg(target_os = "linux")]
                 sysctls.push((br_rp_filter, "2"));
+
+                // Only the Linux sysctl.d writer cares about rootless.
+                #[cfg(not(target_os = "linux"))]
+                let _ = rootless;
+                #[cfg(not(target_os = "linux"))]
+                let path: Option<String> = None;
+                #[cfg(not(target_os = "linux"))]
+                let sysctls = freebsd_bridge_sysctls(internal, data.ipam.ipv6_enabled);
 
                 // writer must be create before the bridge is created
                 let sw = sysctl::SysctlDWriter::new(path, sysctls);
@@ -882,7 +1022,16 @@ fn create_interfaces(
                         }
                     }
                 }
-                create_link_opts.mtu = data.mtu;
+                // FreeBSD's if_bridge requires member interfaces to match the
+                // bridge MTU, so create the bridge with the resolved MTU.
+                #[cfg(target_os = "freebsd")]
+                {
+                    create_link_opts.mtu = mtu;
+                }
+                #[cfg(not(target_os = "freebsd"))]
+                {
+                    create_link_opts.mtu = data.mtu;
+                }
 
                 if data.vlan.is_some() {
                     create_link_opts.info_data =
@@ -890,43 +1039,63 @@ fn create_interfaces(
                 }
 
                 host.create_link(create_link_opts).wrap("create bridge")?;
+                created_bridge = true;
 
-                // Note sysctls must be written after the bridge is created
-                sw.write_sysctls()?;
-                sysctl_writer = Some(sw);
+                let bridge_res = (|| -> NetavarkResult<(u32, u32, Option<Vec<u8>>)> {
+                    // Note sysctls must be written after the bridge is created
+                    sw.write_sysctls()?;
 
-                let link = host
-                    .get_link(LinkID::Name(data.bridge_interface_name.to_string()))
-                    .wrap("get bridge interface")?;
+                    let link = host
+                        .get_link(LinkID::Name(data.bridge_interface_name.to_string()))
+                        .wrap("get bridge interface")?;
 
-                let mut mac = None;
-                for nla in link.attributes.into_iter() {
-                    if let LinkAttribute::Address(addr) = nla {
-                        mac = Some(addr);
-                        break;
+                    let mut mac = None;
+                    for nla in link.attributes.into_iter() {
+                        if let LinkAttribute::Address(addr) = nla {
+                            mac = Some(addr);
+                            break;
+                        }
+                    }
+                    if mac.is_none() {
+                        return Err(NetavarkError::msg(
+                            "failed to get the mac address from the bridge interface",
+                        ));
+                    }
+
+                    #[cfg(target_os = "freebsd")]
+                    if data.ipam.ipv6_enabled {
+                        wrap!(
+                            crate::network::freebsd::disable_ipv6_dad(&data.bridge_interface_name),
+                            "disable ipv6 dad on bridge"
+                        )?;
+                    }
+
+                    for addr in &data.ipam.gateway_addresses {
+                        host.add_addr(link.header.index, addr)
+                            .wrap("add ip addr to bridge")?;
+                    }
+
+                    host.set_up(LinkID::ID(link.header.index))
+                        .wrap("set bridge up")?;
+
+                    Ok((link.header.index, mtu, mac))
+                })();
+                match bridge_res {
+                    Ok(tuple) => {
+                        sysctl_writer = Some(sw);
+                        tuple
+                    }
+                    Err(err) => {
+                        let _ = host.del_link(LinkID::Name(data.bridge_interface_name.to_string()));
+                        return Err(err);
                     }
                 }
-                if mac.is_none() {
-                    return Err(NetavarkError::msg(
-                        "failed to get the mac address from the bridge interface",
-                    ));
-                }
-
-                for addr in &data.ipam.gateway_addresses {
-                    host.add_addr(link.header.index, addr)
-                        .wrap("add ip addr to bridge")?;
-                }
-
-                host.set_up(LinkID::ID(link.header.index))
-                    .wrap("set bridge up")?;
-
-                (link.header.index, mtu, mac)
             }
             _ => return Err(err),
         },
     };
 
-    let mac = create_veth_pair(
+    let mac = match create_veth_pair(
         host,
         netns,
         data,
@@ -936,7 +1105,16 @@ fn create_interfaces(
         hostns_fd,
         netns_fd,
         mtu,
-    )?;
+        container_id,
+    ) {
+        Ok(mac) => mac,
+        Err(err) => {
+            if created_bridge {
+                let _ = host.del_link(LinkID::ID(bridge_index));
+            }
+            return Err(err);
+        }
+    };
     Ok(CreateInterfacesResult {
         mac_address: mac,
         sysctl_writer,
@@ -945,6 +1123,7 @@ fn create_interfaces(
 }
 
 /// return the container veth mac address
+#[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 fn create_veth_pair<'fd>(
     host: &mut Socket<NetlinkRoute>,
@@ -953,9 +1132,10 @@ fn create_veth_pair<'fd>(
     primary_index: u32,
     bridge_mac: Option<Vec<u8>>,
     internal: bool,
-    hostns_fd: BorrowedFd<'fd>,
-    netns_fd: BorrowedFd<'fd>,
+    hostns_fd: NetnsRef<'fd>,
+    netns_fd: NetnsRef<'fd>,
     mtu: u32,
+    _container_id: &str,
 ) -> NetavarkResult<String> {
     let mut peer_opts =
         CreateLinkOptions::new(data.container_interface_name.to_string(), InfoKind::Veth);
@@ -1089,6 +1269,187 @@ fn create_veth_pair<'fd>(
     }
 
     Ok(mac)
+}
+
+/// A random unicast, locally administered MAC, as Linux gives a new veth.
+#[cfg(not(target_os = "linux"))]
+fn random_mac() -> Vec<u8> {
+    let mut mac: [u8; 6] = rand::random();
+    mac[0] = (mac[0] & 0xfe) | 0x02;
+    mac.to_vec()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn epair_description(container_id: &str, container_ifname: &str) -> String {
+    format!("netavark:{container_id}:{container_ifname}")
+}
+
+/// FreeBSD: an epair. Its "a" end joins the bridge, its "b" end is moved
+/// into the jail and renamed there. Returns the container side's mac.
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+fn create_veth_pair<'fd>(
+    host: &mut Socket<NetlinkRoute>,
+    netns: &mut Socket<NetlinkRoute>,
+    data: &InternalData,
+    primary_index: u32,
+    bridge_mac: Option<Vec<u8>>,
+    internal: bool,
+    _hostns_fd: NetnsRef<'fd>,
+    netns_fd: NetnsRef<'fd>,
+    mtu: u32,
+    container_id: &str,
+) -> NetavarkResult<String> {
+    use crate::network::freebsd;
+
+    let a = wrap!(freebsd::create_interface("epair"), "create epair")?;
+    let b = format!("{}b", &a[..a.len() - 1]);
+    let mut host_name = a.clone();
+
+    let result = (|| -> NetavarkResult<String> {
+        if !data.host_interface_name.is_empty() {
+            wrap!(
+                freebsd::rename_interface(&a, &data.host_interface_name),
+                format!("rename {a} to {}", data.host_interface_name)
+            )?;
+            host_name = data.host_interface_name.clone();
+        }
+        if !container_id.is_empty() {
+            let descr = epair_description(container_id, &data.container_interface_name);
+            wrap!(
+                freebsd::set_description(&host_name, &descr),
+                format!("set description on {host_name}")
+            )?;
+        }
+        if mtu != 0 {
+            host.set_mtu(LinkID::Name(host_name.clone()), mtu)
+                .wrap("set host epair mtu")?;
+            host.set_mtu(LinkID::Name(b.clone()), mtu)
+                .wrap("set container epair mtu")?;
+        }
+        // FreeBSD derives an epair's MAC from the host id and the
+        // interface name, and names are reused, so every container that
+        // gets epairNb would get the same MAC. Linux gives each veth a
+        // random one; do the same unless a static MAC was asked for.
+        // FreeBSD also accepts an all-zero or multicast MAC, which the
+        // Linux kernel refuses with EADDRNOTAVAIL; refuse it the same way.
+        let mac = match &data.mac_address {
+            Some(mac) if mac.iter().all(|b| *b == 0) || mac.first().is_some_and(|b| b & 1 == 1) => {
+                return Err(NetavarkError::msg(format!(
+                    "set container epair mac {}: Cannot assign requested address",
+                    CoreUtils::encode_address_to_hex(mac)
+                )));
+            }
+            Some(mac) => mac.clone(),
+            None => random_mac(),
+        };
+        host.set_mac_address(LinkID::Name(b.clone()), mac)
+            .wrap("set container epair mac")?;
+        wrap!(
+            freebsd::move_to_jail(&b, netns_fd.jid()),
+            format!("move {b} into the jail")
+        )?;
+        let (from, to, ipv6) = (
+            b.clone(),
+            data.container_interface_name.clone(),
+            data.ipam.ipv6_enabled,
+        );
+        netns_fd.run(move || {
+            wrap!(
+                freebsd::rename_interface(&from, &to),
+                format!("rename {from} to {to} in the jail")
+            )?;
+            if ipv6 {
+                wrap!(
+                    freebsd::disable_ipv6_dad(&to),
+                    format!("disable ipv6 dad on {to} in the jail")
+                )?;
+            }
+            Ok(())
+        })?;
+        if data.ipam.ipv6_enabled {
+            wrap!(
+                freebsd::disable_ipv6_dad(&host_name),
+                format!("disable ipv6 dad on {host_name}")
+            )?;
+        }
+        wrap!(
+            freebsd::bridge_add_member(&data.bridge_interface_name, &host_name),
+            format!("add {host_name} to bridge {}", data.bridge_interface_name)
+        )?;
+
+        let veth = netns
+            .get_link(LinkID::Name(data.container_interface_name.to_string()))
+            .wrap("get container epair")?;
+
+        let mut mac = String::from("");
+        for nla in veth.attributes.into_iter() {
+            if let LinkAttribute::Address(ref addr) = nla {
+                mac = CoreUtils::encode_address_to_hex(addr);
+            }
+        }
+        if mac.is_empty() {
+            return Err(NetavarkError::Message(
+                "failed to get the mac address from the container epair interface".to_string(),
+            ));
+        }
+
+        let host_link = host
+            .get_link(LinkID::Name(host_name.clone()))
+            .wrap("get host epair")?
+            .header
+            .index;
+        host.set_up(LinkID::ID(host_link))
+            .wrap("failed to set host epair up")?;
+
+        // See the Linux version: pin the bridge mac so it does not follow
+        // whichever member has the lowest one.
+        if let Some(m) = bridge_mac {
+            host.set_mac_address(LinkID::ID(primary_index), m)
+                .wrap("set static mac on bridge")?;
+        }
+
+        for addr in &data.ipam.container_addresses {
+            netns
+                .add_addr(veth.header.index, addr)
+                .wrap("add ip addr to container epair")?;
+        }
+
+        netns
+            .set_up(LinkID::ID(veth.header.index))
+            .wrap("set container epair up")?;
+
+        if !internal && !data.no_default_route {
+            core_utils::add_default_routes(netns, &data.ipam.gateway_addresses, data.metric)?;
+        }
+
+        for route in data.ipam.routes.iter() {
+            netns.add_route(route)?
+        }
+
+        Ok(mac)
+    })();
+    match result {
+        Ok(mac) => Ok(mac),
+        Err(e) => {
+            let _ = freebsd::destroy_interface(&host_name);
+            Err(NetavarkError::wrap("create epair", e))
+        }
+    }
+}
+
+/// Forwarding is global on FreeBSD, and an internal network is kept from
+/// routing by its firewall rules rather than a per-interface knob.
+#[cfg(not(target_os = "linux"))]
+fn freebsd_bridge_sysctls(internal: bool, ipv6: bool) -> Vec<(String, &'static str)> {
+    let mut sysctls = Vec::with_capacity(2);
+    if !internal {
+        sysctls.push(("net.inet.ip.forwarding".to_string(), "1"));
+        if ipv6 {
+            sysctls.push(("net.inet6.ip6.forwarding".to_string(), "1"));
+        }
+    }
+    sysctls
 }
 
 /// Make sure the LinkMessage is of type bridge and if vlan is set also checks
