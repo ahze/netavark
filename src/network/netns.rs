@@ -111,7 +111,9 @@ mod freebsd {
         /// Uses an async-signal-safe forked helper with zero heap allocations
         /// in the child so it is safe both in single-threaded CLI invocations
         /// and inside the multi-threaded Tokio `netavark dhcp-proxy` daemon.
-        pub fn netlink_socket<P: NetlinkFamily, N: Namespace>(&self) -> NetavarkResult<Socket<P, N>> {
+        pub fn netlink_socket<P: NetlinkFamily, N: Namespace>(
+            &self,
+        ) -> NetavarkResult<Socket<P, N>> {
             if self.jid < 0 {
                 return Socket::new();
             }
