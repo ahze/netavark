@@ -72,7 +72,26 @@ impl Setup {
             let lo = netns.netlink.get_link(LinkID::Name("lo0".to_string()))?;
             for addr in ["127.0.0.1/8", "::1/128"] {
                 let addr: ipnet::IpNet = addr.parse().expect("loopback address");
-                netns.netlink.add_addr(lo.header.index, &addr)?;
+                match netns.netlink.add_addr(lo.header.index, &addr) {
+                    Ok(()) => {}
+                    Err(NetavarkError::Netlink(ref e)) if -e.raw_code() == libc::EEXIST => {}
+                    Err(ref e)
+                        if matches!(addr, ipnet::IpNet::V6(_))
+                            && matches!(
+                                e.unwrap(),
+                                NetavarkError::Netlink(nl)
+                                    if matches!(
+                                        -nl.raw_code(),
+                                        libc::EACCES
+                                            | libc::EAFNOSUPPORT
+                                            | libc::EPROTONOSUPPORT
+                                    )
+                            ) =>
+                    {
+                        debug!("skipping loopback ipv6 address {addr}: {e}");
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             netns.netlink.set_up(LinkID::ID(lo.header.index))?;
         }

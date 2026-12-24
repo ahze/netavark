@@ -1324,7 +1324,16 @@ fn create_interfaces(
                         }
                     }
                 }
-                create_link_opts.mtu = data.mtu;
+                // FreeBSD's if_bridge requires member interfaces to match the
+                // bridge MTU, so create the bridge with the resolved MTU.
+                #[cfg(target_os = "freebsd")]
+                {
+                    create_link_opts.mtu = mtu;
+                }
+                #[cfg(not(target_os = "freebsd"))]
+                {
+                    create_link_opts.mtu = data.mtu;
+                }
 
                 if data.vlan.is_some() {
                     create_link_opts.info_data =
