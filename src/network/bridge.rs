@@ -11,7 +11,7 @@ use crate::network::core_utils::get_default_route_interface;
 #[cfg(target_os = "linux")]
 use crate::network::core_utils::is_using_systemd;
 use crate::network::dhcp::{dhcp_teardown, get_dhcp_lease};
-use crate::network::netlink::Socket;
+use crate::network::netlink::{ContainerNs, Socket};
 #[cfg(target_os = "linux")]
 use crate::network::netlink_route::parse_create_link_options;
 use crate::network::netlink_route::{CreateLinkOptions, LinkID, NetlinkRoute};
@@ -222,7 +222,10 @@ impl driver::NetworkDriver for Bridge<'_> {
 
     fn setup(
         &self,
-        netlink_sockets: (&mut Socket<NetlinkRoute>, &mut Socket<NetlinkRoute>),
+        netlink_sockets: (
+            &mut Socket<NetlinkRoute>,
+            &mut Socket<NetlinkRoute, ContainerNs>,
+        ),
     ) -> NetavarkResult<(StatusBlock, Option<AardvarkEntry<'_>>)> {
         let data = match &self.data {
             Some(d) => d,
@@ -284,7 +287,10 @@ impl driver::NetworkDriver for Bridge<'_> {
 
     fn teardown(
         &self,
-        netlink_sockets: (&mut Socket<NetlinkRoute>, Option<&mut Socket<NetlinkRoute>>),
+        netlink_sockets: (
+            &mut Socket<NetlinkRoute>,
+            Option<&mut Socket<NetlinkRoute, ContainerNs>>,
+        ),
     ) -> NetavarkResult<()> {
         let (host_sock, netns_sock) = netlink_sockets;
 
@@ -526,7 +532,7 @@ impl<'a> Bridge<'a> {
     /// Returns `true` if the container veth/epair interface was deleted cleanly.
     fn netns_teardown(
         &self,
-        netns: &mut Socket<NetlinkRoute>,
+        netns: &mut Socket<NetlinkRoute, ContainerNs>,
         error_list: &mut NetavarkErrorList,
     ) -> bool {
         if let Err(err) = dhcp_teardown(&self.info, netns) {
@@ -1174,7 +1180,7 @@ const IPV6_FORWARD: &str = "net/ipv6/conf/all/forwarding";
 #[allow(clippy::too_many_arguments)]
 fn create_interfaces(
     host: &mut Socket<NetlinkRoute>,
-    netns: &mut Socket<NetlinkRoute>,
+    netns: &mut Socket<NetlinkRoute, ContainerNs>,
     data: &InternalData,
     internal: bool,
     rootless: bool,
@@ -1436,7 +1442,7 @@ fn create_interfaces(
 #[allow(clippy::too_many_arguments)]
 fn create_veth_pair<'fd>(
     host: &mut Socket<NetlinkRoute>,
-    netns: &mut Socket<NetlinkRoute>,
+    netns: &mut Socket<NetlinkRoute, ContainerNs>,
     data: &InternalData,
     primary_index: u32,
     bridge_mac: Option<Vec<u8>>,
@@ -1599,7 +1605,7 @@ fn epair_description(container_id: &str, container_ifname: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 fn create_veth_pair<'fd>(
     host: &mut Socket<NetlinkRoute>,
-    netns: &mut Socket<NetlinkRoute>,
+    netns: &mut Socket<NetlinkRoute, ContainerNs>,
     data: &InternalData,
     primary_index: u32,
     bridge_mac: Option<Vec<u8>>,
