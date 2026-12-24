@@ -40,7 +40,7 @@ mod linux {
 mod freebsd {
     use super::NetnsExt;
     use crate::error::{ErrorWrap, NetavarkError, NetavarkResult};
-    use crate::network::netlink::{NetlinkFamily, Socket};
+    use crate::network::netlink::{Namespace, NetlinkFamily, Socket};
     use crate::network::netlink_socket::Socket as RawSocket;
     use nix::sys::socket::{
         recvmsg, sendmsg, socketpair, AddressFamily, ControlMessage, ControlMessageOwned, MsgFlags,
@@ -111,7 +111,9 @@ mod freebsd {
         /// Uses an async-signal-safe forked helper with zero heap allocations
         /// in the child so it is safe both in single-threaded CLI invocations
         /// and inside the multi-threaded Tokio `netavark dhcp-proxy` daemon.
-        pub fn netlink_socket<P: NetlinkFamily>(&self) -> NetavarkResult<Socket<P>> {
+        pub fn netlink_socket<P: NetlinkFamily, N: Namespace>(
+            &self,
+        ) -> NetavarkResult<Socket<P, N>> {
             if self.jid < 0 {
                 return Socket::new();
             }
