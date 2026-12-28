@@ -2,7 +2,7 @@ use crate::network::netns::NetnsRef;
 use log::{debug, error};
 use std::{collections::HashMap, net::IpAddr};
 
-use crate::network::netlink::Socket;
+use crate::network::netlink::{ContainerNs, Socket};
 use crate::network::netlink_route::{CreateLinkOptions, LinkID, NetlinkRoute};
 use netlink_packet_route::link::{
     InfoData, InfoIpVlan, InfoKind, InfoMacVlan, IpVlanMode, MacVlanMode,
@@ -146,7 +146,10 @@ impl driver::NetworkDriver for Vlan<'_> {
 
     fn setup(
         &self,
-        netlink_sockets: (&mut Socket<NetlinkRoute>, &mut Socket<NetlinkRoute>),
+        netlink_sockets: (
+            &mut Socket<NetlinkRoute>,
+            &mut Socket<NetlinkRoute, ContainerNs>,
+        ),
     ) -> Result<(StatusBlock, Option<AardvarkEntry<'_>>), NetavarkError> {
         let data = match &self.data {
             Some(d) => d,
@@ -222,7 +225,10 @@ impl driver::NetworkDriver for Vlan<'_> {
 
     fn teardown(
         &self,
-        netlink_sockets: (&mut Socket<NetlinkRoute>, Option<&mut Socket<NetlinkRoute>>),
+        netlink_sockets: (
+            &mut Socket<NetlinkRoute>,
+            Option<&mut Socket<NetlinkRoute, ContainerNs>>,
+        ),
     ) -> NetavarkResult<()> {
         let netns_sock = match netlink_sockets.1 {
             Some(s) => s,
@@ -245,7 +251,7 @@ impl driver::NetworkDriver for Vlan<'_> {
 
 fn setup(
     host: &mut Socket<NetlinkRoute>,
-    netns: &mut Socket<NetlinkRoute>,
+    netns: &mut Socket<NetlinkRoute, ContainerNs>,
     if_name: &str,
     data: &InternalData,
     hostns_fd: NetnsRef<'_>,
